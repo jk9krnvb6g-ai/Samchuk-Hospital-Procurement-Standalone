@@ -5,12 +5,6 @@
 -- IMPORTANT: Contains NO DROP DATABASE, NO TRUNCATE, and NO destructive commands.
 -- =============================================================================
 
-CREATE DATABASE IF NOT EXISTS `procurement_standalone_test`
-  CHARACTER SET utf8mb4
-  COLLATE utf8mb4_unicode_ci;
-
-USE `procurement_standalone_test`;
-
 -- 1. Work Groups (กลุ่มงาน)
 CREATE TABLE IF NOT EXISTS `work_groups` (
   `id` VARCHAR(50) NOT NULL PRIMARY KEY,

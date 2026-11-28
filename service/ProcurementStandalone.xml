@@ -1,11 +1,12 @@
 <!--
   =============================================================================
-  WinSW Configuration — Samchuk Hospital Procurement Standalone
+  WinSW Configuration — Samchuk Hospital Procurement Standalone (V1.1)
   Service ID      : ProcurementStandalone
   Display Name    : Samchuk Hospital Procurement Standalone
   Target Server   : Windows Server 2025 Standard (10.2.0.23)
   HTTPS Port      : 4102
   Working Dir     : D:\WebApps\Procurement\App
+  Service Account : NT AUTHORITY\LocalService (Least Privilege)
   =============================================================================
 -->
 <service>
@@ -22,12 +23,19 @@
   <startmode>Automatic</startmode>
   <delayedAutoStart>true</delayedAutoStart>
 
+  <!-- Least Privilege Service Account (P0-08: Never LocalSystem) -->
+  <serviceaccount>
+    <domain>NT AUTHORITY</domain>
+    <user>LocalService</user>
+  </serviceaccount>
+
   <!-- Environment Variables -->
   <env name="NODE_ENV" value="production" />
   <env name="HOST" value="0.0.0.0" />
   <env name="PORT" value="4102" />
   <env name="FRONTEND_BASE_PATH" value="/Procurement/" />
   <env name="API_BASE_PATH" value="/api/Procurement" />
+  <env name="PROCUREMENT_ENV_FILE" value="D:/WebApps/Procurement/Config/.env" />
   <env name="HTTPS_ENABLED" value="true" />
   <env name="HTTPS_CERT_PATH" value="D:/WebApps/Procurement/Certs/server.crt" />
   <env name="HTTPS_KEY_PATH" value="D:/WebApps/Procurement/Certs/server.key" />
@@ -37,7 +45,7 @@
   <!-- Graceful Shutdown -->
   <stoptimeout>15sec</stoptimeout>
 
-  <!-- Windows Service Auto-Recovery Policy (Phase 8) -->
+  <!-- Windows Service Auto-Recovery Policy -->
   <!-- First Failure: 5s, Second Failure: 30s, Subsequent: 60s -->
   <onfailure action="restart" delay="5 sec" />
   <onfailure action="restart" delay="30 sec" />

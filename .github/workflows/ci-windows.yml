@@ -2,9 +2,9 @@ name: Samchuk Procurement Standalone CI
 
 on:
   push:
-    branches: [main, production-hardening-v1]
+    branches: [main, production-hardening-v1, production-hardening-v1.1]
   pull_request:
-    branches: [main, production-hardening-v1]
+    branches: [main, production-hardening-v1, production-hardening-v1.1]
 
 jobs:
   windows-build-and-test:
@@ -29,13 +29,16 @@ jobs:
       - name: Install Dependencies (Deterministic npm ci)
         run: npm ci
 
+      - name: Verify Migration Dry-Run Plan
+        run: npx tsx scripts/db-migrate.ts --dry-run
+
       - name: TypeScript & Lint Verification
         run: npm run lint
 
       - name: Production Build Verification (/Procurement/)
         run: npm run build
 
-      - name: Run Full 45-Case Regression & 100-Request Concurrency Suite
+      - name: Run Full Regression & 100-Request Concurrency Suite
         run: npm test
 
   mysql-integration-and-concurrency:
@@ -76,8 +79,11 @@ jobs:
           node-version: "22.x"
           cache: "npm"
 
-      - name: Install Dependencies
+      - name: Install Dependencies (Deterministic npm ci)
         run: npm ci
+
+      - name: Verify MySQL Migration Dry-Run Plan
+        run: npx tsx scripts/db-migrate.ts --dry-run
 
       - name: Apply Approved Non-Destructive Schema Migration to Isolated CI MySQL
         run: npx tsx scripts/db-migrate.ts --approve-migrations
@@ -85,5 +91,8 @@ jobs:
       - name: Run Read-Only MySQL Schema Compatibility Audit
         run: npm run db:audit
 
-      - name: Run Automated Regression & MySQL Concurrency Tests
+      - name: Build Production Frontend Bundle (/Procurement/) for Verification
+        run: npm run build
+
+      - name: Run Automated Regression & MySQL 100-Request Concurrency Tests
         run: npm test

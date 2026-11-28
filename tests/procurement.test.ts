@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * ============================================================================
- * Samchuk Hospital Procurement Registry System — Standalone Production Hardening V1.0
- * Comprehensive 45-Case Automated Regression, Concurrency (100 simultaneous requests),
- * Production Fail-Closed, Single-Port HTTPS, WinSW & Deployment Verification Suite
+ * Samchuk Hospital Procurement Registry System — Standalone Final Production Fix V1.1
+ * Comprehensive Automated Regression, Concurrency (100 simultaneous requests),
+ * Strict Schema Audit, Migration Bootstrap, Deadlock Retry, Number Preservation,
+ * Deleted Number Reuse Prevention, Backdated Chronology, Fail-Closed Frontend,
+ * Single-Port HTTPS, WinSW Least-Privilege & Deployment Rollback Suite
  * ============================================================================
  */
 
@@ -22,13 +24,19 @@ import {
   normalizeApiBasePath,
   normalizeFrontendBasePath,
   validateHttpsCredentials,
+  verifyFrontendBuildArtifacts,
 } from '../backend/app';
 import {
+  checkBackdatedChronologyTx,
+  connectDatabaseOnly,
   dbExecute,
   dbQuery,
   generateMasterSequenceTx,
   generateOfficialNumberTx,
+  getActiveDbEngine,
+  getMigrationPlan,
   resetTestDatabase,
+  runSafeMigrations,
   validateDatabaseCompatibility,
   validateProductionDatabaseEnv,
   withTransaction,
@@ -48,18 +56,21 @@ import {
 } from '../src/shared/numbering';
 import { RecordType } from '../src/types';
 
-describe('Part 1: Numbering Engine, Thai Numerals & Fiscal Year Boundary (Cases 11-14, 16-17, 26-27)', () => {
-  it('[Case 27] converts between Arabic and Thai numerals accurately', () => {
+describe('Part 1: Numbering Engine, Thai Numerals & Fiscal Year Boundary (P0-04 / Cases 11-14, 16-17, 26-27)', () => {
+  it('[Case 27 / P0-04] converts and parses between Arabic and Thai numerals accurately', () => {
     expect(toThaiNum(2570)).toBe('๒๕๗๐');
     expect(toThaiNum('สพ 0033.06/14/15')).toBe('สพ ๐๐๓๓.๐๖/๑๔/๑๕');
     expect(toArabic('สพ ๐๐๓๓.๐๖/๑๔/๑๕')).toBe('สพ 0033.06/14/15');
+    expect(parseMasterSequenceNumber('สพ ๐๐๓๓.๐๖/๑๔/๑๕๙')).toBe(159);
+    expect(parseMasterSequenceNumber('สพ 0033.06/14/159')).toBe(159);
   });
 
-  it('[Case 26] computes Thai Fiscal Year accurately across Sep 30 / Oct 1 boundary', () => {
+  it('[Case 26 / P0-04] computes Thai Fiscal Year accurately across Sep 30 / Oct 1 boundary', () => {
     expect(getFiscalYear('2026-09-30')).toBe(2569);
     expect(getFiscalYear('2026-10-01')).toBe(2570);
     expect(getFiscalYear('2026-11-13')).toBe(2570);
     expect(getFiscalYear('2027-09-30')).toBe(2570);
+    expect(getFiscalYear('2027-10-01')).toBe(2571);
     expect(getFiscalYear('2569-10-01')).toBe(2570);
     expect(getFiscalYear('01/10/2026')).toBe(2570);
     expect(getFiscalYear('30/09/2026')).toBe(2569);
@@ -110,16 +121,28 @@ describe('Part 1: Numbering Engine, Thai Numerals & Fiscal Year Boundary (Cases 
   });
 });
 
-describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (Cases 1-10, 15, 18-25, 28-33, 41-43)', () => {
+describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Numbering Safety Suite (P0-02, P0-03, P0-04 / Cases 1-10, 15, 18-25, 28-33, 41-43)', () => {
   let app: Express;
   let adminToken = '';
   let officerToken = '';
   let nurseToken = '';
   let execToken = '';
+  const expectedEngine = (process.env.PROCUREMENT_DB_ENGINE || 'sqlite').toLowerCase();
 
   beforeAll(async () => {
+    // Ensure production dist build exists before running full API + readiness tests
+    const distCheck = verifyFrontendBuildArtifacts();
+    if (!distCheck.valid) {
+      execSync('npm run build', { stdio: 'inherit' });
+    }
+
     await resetTestDatabase(':memory:');
-    app = await createApp({ skipVite: true });
+    // [P0-04] Verify resetTestDatabase NEVER silently switches to SQLite when PROCUREMENT_DB_ENGINE=mysql
+    const activeEngine = getActiveDbEngine();
+    console.info(`[TEST SUITE ENGINE REPORT] Configured=${expectedEngine}, Active=${activeEngine}`);
+    expect(activeEngine).toBe(expectedEngine === 'mysql' ? 'mysql' : 'sqlite');
+
+    app = await createApp({ skipVite: true, attachFrontend: true });
 
     // [Case 1] Login for ADMIN, USER (dept_1), USER (dept_3), and EXECUTIVE
     const adminRes = await request(app)
@@ -147,7 +170,52 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     execToken = execRes.body.token;
   });
 
-  it('[Cases 42-43] passes health/live, health/ready, and health/version checks', async () => {
+  it('[P0-02 & P0-03] verifies 4-stage Migration Bootstrap, untruncated Dry-Run Plan, and 14-point Strict Schema Compatibility Audit', async () => {
+    const connEngine = await connectDatabaseOnly();
+    expect(connEngine).toBe(expectedEngine === 'mysql' ? 'mysql' : 'sqlite');
+
+    // Dry-run plan must return all 13 tables and 17 secondary indexes without truncation
+    const plan = getMigrationPlan(connEngine);
+    expect(plan.version).toBe('001_schema_init');
+    expect(plan.tableStatements).toHaveLength(13);
+    expect(plan.indexStatements).toHaveLength(17);
+    expect(plan.tableStatements.every((s) => s.length > 40 && !s.endsWith('...'))).toBe(true);
+    expect(plan.indexStatements.every((idx) => idx.sql.length > 20 && !idx.sql.endsWith('...'))).toBe(true);
+
+    // Unapproved migration in production mode must fail closed
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      await expect(runSafeMigrations({ approved: false })).rejects.toThrow(
+        /Automatic schema migration is strictly forbidden in production/
+      );
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+    }
+
+    // Approved migration is idempotent and succeeds
+    await expect(runSafeMigrations({ approved: true })).resolves.toBeUndefined();
+
+    // Post-migration strict compatibility check (14 criteria)
+    const audit = await validateDatabaseCompatibility();
+    expect(audit.compatible).toBe(true);
+    expect(audit.engine).toBe(connEngine);
+    expect(audit.criticalBlockers).toHaveLength(0);
+    expect(audit.missingTables).toHaveLength(0);
+    expect(audit.missingColumns).toHaveLength(0);
+    expect(audit.typeMismatches).toHaveLength(0);
+    expect(audit.nullabilityMismatches).toHaveLength(0);
+    expect(audit.primaryKeyIssues).toHaveLength(0);
+    expect(audit.sequenceCompositePkValid).toBe(true);
+    expect(audit.uniqueIndexIssues).toHaveLength(0);
+    expect(audit.missingIndexes).toHaveLength(0);
+    expect(audit.engineIssues).toHaveLength(0);
+    expect(audit.charsetIssues).toHaveLength(0);
+    expect(audit.collationIssues).toHaveLength(0);
+    expect(audit.transactionCompatible).toBe(true);
+  });
+
+  it('[Cases 42-43 / P0-07] passes health/live, health/ready (with frontendReady & active engine), and health/version checks', async () => {
     const live = await request(app).get('/api/Procurement/health/live');
     expect(live.status).toBe(200);
     expect(live.body.status).toBe('UP');
@@ -156,22 +224,26 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     const ready = await request(app).get('/api/Procurement/health/ready');
     expect(ready.status).toBe(200);
     expect(ready.body.status).toBe('READY');
+    expect(ready.body.databaseEngine).toBe(expectedEngine === 'mysql' ? 'mysql' : 'sqlite');
     expect(ready.body.schemaCompatible).toBe(true);
+    expect(ready.body.transactionCompatible).toBe(true);
+    expect(ready.body.sequenceCompositePkValid).toBe(true);
+    expect(ready.body.frontendReady).toBe(true);
+    expect(ready.body.frontendReferencedAssets.length).toBeGreaterThanOrEqual(2);
 
     const ver = await request(app).get('/api/Procurement/health/version');
     expect(ver.status).toBe(200);
     expect(ver.body.applicationVersion).toBe('2.0.0');
+    expect(ver.body.frontendAssetsValid).toBe(true);
   });
 
   it('[Cases 2-3] handles logout and session expiration properly', async () => {
-    // Login a temporary session to test logout & expiration
     const loginRes = await request(app)
       .post('/api/Procurement/auth/login')
       .send({ username: 'officer', password: 'Officer@2570' });
     expect(loginRes.status).toBe(200);
     const tempToken = loginRes.body.token;
 
-    // Verify token works initially
     const meOk = await request(app)
       .get('/api/Procurement/auth/me')
       .set('Authorization', `Bearer ${tempToken}`);
@@ -205,10 +277,8 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
   });
 
   it('[Cases 4-7] enforces Role-Based Access Control (ADMIN, USER, EXECUTIVE) and Department Access Control', async () => {
-    // Unauthenticated rejected
     expect((await request(app).get('/api/Procurement/procurements')).status).toBe(401);
 
-    // [Case 6] EXECUTIVE can view executive dashboard but cannot create records
     const execDash = await request(app)
       .get('/api/Procurement/dashboard/executive')
       .set('Authorization', `Bearer ${execToken}`);
@@ -226,7 +296,6 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
       });
     expect(execCreate.status).toBe(403);
 
-    // [Case 5] USER cannot view executive dashboard or users list
     const userExecDash = await request(app)
       .get('/api/Procurement/dashboard/executive')
       .set('Authorization', `Bearer ${officerToken}`);
@@ -237,13 +306,11 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
       .set('Authorization', `Bearer ${officerToken}`);
     expect(userUsersList.status).toBe(403);
 
-    // [Case 4] ADMIN can view users list
     const adminUsersList = await request(app)
       .get('/api/Procurement/users')
       .set('Authorization', `Bearer ${adminToken}`);
     expect(adminUsersList.status).toBe(200);
 
-    // [Case 7] Department Access Control: nurse_proc (dept_3, wg_2) cannot modify officer's record in dept_1 (wg_1)
     const blockCrossDeptEdit = await request(app)
       .patch('/api/Procurement/procurements/proc_seed_3')
       .set('Authorization', `Bearer ${nurseToken}`)
@@ -251,7 +318,7 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     expect(blockCrossDeptEdit.status).toBe(403);
   });
 
-  it('[Cases 8-15] creates PURCHASE, HIRING, OTHER with NULL, 0, <1, =1 Baht and auto-issues Official Number on edit', async () => {
+  it('[Cases 8-15 & P0-04] creates PURCHASE, HIRING, OTHER with NULL, 0, <1, =1 Baht, auto-issues Official Number on edit, and preserves existing Official Number on subsequent edits', async () => {
     // [Case 11] Create PURCHASE with amount = null
     const nullRes = await request(app)
       .post('/api/Procurement/procurements')
@@ -361,15 +428,144 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
       .send({ amount: 3200.0 });
     expect(editAmtRes.status).toBe(200);
     expect(editAmtRes.body.officialNumber).toMatch(/^พด\. \d+\/2570$/);
+
+    const issuedRequestId = editAmtRes.body.requestId;
+    const issuedOfficialNumber = editAmtRes.body.officialNumber;
+
+    // [P0-04: Existing Number Preservation on Edit]
+    // Editing amount, company, or remarks on an already-numbered record MUST preserve its original requestId and officialNumber
+    const secondEditRes = await request(app)
+      .patch(`/api/Procurement/procurements/${nullRes.body.id}`)
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        amount: 4800.0,
+        company: 'บริษัท แก้ไขราคาแต่ห้ามเปลี่ยนเลข จำกัด',
+        remarks: 'แก้ไขวงเงินครั้งที่ 2 ต้องคงเลขสั่งซื้อเดิม',
+      });
+    expect(secondEditRes.status).toBe(200);
+    expect(secondEditRes.body.requestId).toBe(issuedRequestId);
+    expect(secondEditRes.body.officialNumber).toBe(issuedOfficialNumber);
+  });
+
+  it('[P0-04] prevents Deleted Number Reuse and enforces Backdated Chronology Guard', async () => {
+    // 1. Create a latest dated record on 2026-11-20
+    const recA = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        requestDate: '2026-11-20',
+        category: 'วัสดุสำนักงาน',
+        itemCount: 1,
+        amount: 1500,
+        company: 'บริษัท ทดสอบห้ามใช้เลขซ้ำ จำกัด',
+        type: 'PURCHASE',
+        force: true,
+      });
+    expect(recA.status).toBe(201);
+    const seqA = parseMasterSequenceNumber(recA.body.requestId);
+    const poA = parseOfficialRunningNumber(recA.body.officialNumber, 'พด.');
+
+    // 2. Soft-delete recA (the highest-numbered record)
+    const delA = await request(app)
+      .delete(`/api/Procurement/procurements/${recA.body.id}`)
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({ reason: 'ลบรายการล่าสุดเพื่อพิสูจน์ว่าไม่นำเลขกลับมาใช้ซ้ำ' });
+    expect(delA.status).toBe(200);
+
+    // 3. Create next record recB -> MUST advance to seqA + 1 and poA + 1 (never reuse seqA or poA!)
+    const recB = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        requestDate: '2026-11-20',
+        category: 'วัสดุสำนักงาน',
+        itemCount: 1,
+        amount: 2000,
+        company: 'บริษัท รายการถัดไปหลังลบ จำกัด',
+        type: 'PURCHASE',
+        force: true,
+      });
+    expect(recB.status).toBe(201);
+    expect(parseMasterSequenceNumber(recB.body.requestId)).toBe(seqA + 1);
+    expect(parseOfficialRunningNumber(recB.body.officialNumber, 'พด.')).toBe(poA + 1);
+
+    // 4. Also test permanent delete of an unvalued draft record with highest master sequence
+    const draftHighest = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        requestDate: '2026-11-20',
+        category: 'วัสดุสำนักงาน',
+        itemCount: 1,
+        amount: null,
+        company: 'บริษัท ทดสอบลบถาวรห้ามเลขถอยหลัง',
+        type: 'PURCHASE',
+        force: true,
+      });
+    expect(draftHighest.status).toBe(201);
+    const draftSeq = parseMasterSequenceNumber(draftHighest.body.requestId);
+
+    // Permanent delete by admin
+    const permDel = await request(app)
+      .delete(`/api/Procurement/procurements/${draftHighest.body.id}/permanent`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        confirmRequestId: draftHighest.body.requestId,
+        reason: 'ทดสอบลบถาวรแล้วเลขถัดไปต้องเดินหน้าต่อ',
+      });
+    expect(permDel.status).toBe(200);
+
+    const afterPermDel = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        requestDate: '2026-11-20',
+        category: 'วัสดุสำนักงาน',
+        itemCount: 1,
+        amount: null,
+        company: 'บริษัท หลังลบถาวร',
+        type: 'PURCHASE',
+        force: true,
+      });
+    expect(afterPermDel.status).toBe(201);
+    expect(parseMasterSequenceNumber(afterPermDel.body.requestId)).toBe(draftSeq + 1);
+
+    // 5. [P0-04: Backdated Record Chronology Check]
+    // Attempting to create a record on 2026-11-01 (earlier than 2026-11-20) WITHOUT force:true must return 409 warning
+    const backdatedBlocked = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        requestDate: '2026-11-01',
+        category: 'วัสดุสำนักงาน',
+        itemCount: 1,
+        amount: 900,
+        company: 'บริษัท ลงวันที่ย้อนหลัง',
+        type: 'PURCHASE',
+      });
+    expect(backdatedBlocked.status).toBe(409);
+    expect(backdatedBlocked.body.isWarning).toBe(true);
+    expect(backdatedBlocked.body.message).toContain('2026-11-20');
+
+    // Direct transactional helper verification
+    const chronoCheck = await withTransaction((tx) =>
+      checkBackdatedChronologyTx(tx, {
+        departmentId: 'dept_1',
+        amount: 900,
+        requestDate: '2026-11-01',
+        type: RecordType.PURCHASE,
+      })
+    );
+    expect(chronoCheck.valid).toBe(false);
+    expect(chronoCheck.message).toContain('2026-11-20');
   });
 
   it('[Cases 18-25] handles Consideration, Receiving, Lock/Unlock, Soft Delete, Restore, Permanent Delete Guard & Audit Log', async () => {
-    // Create unvalued record for delete lifecycle test
     const draftRes = await request(app)
       .post('/api/Procurement/procurements')
       .set('Authorization', `Bearer ${officerToken}`)
       .send({
-        requestDate: '2026-11-13',
+        requestDate: '2026-11-21',
         category: 'วัสดุคอมพิวเตอร์',
         itemCount: 1,
         amount: null,
@@ -393,12 +589,11 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
       .set('Authorization', `Bearer ${adminToken}`);
     expect(restoreRec.status).toBe(200);
 
-    // Now create valued record for Consideration, Receiving, Lock/Unlock & Permanent Delete Protection
     const createRes = await request(app)
       .post('/api/Procurement/procurements')
       .set('Authorization', `Bearer ${officerToken}`)
       .send({
-        requestDate: '2026-11-13',
+        requestDate: '2026-11-21',
         category: 'วัสดุคอมพิวเตอร์',
         itemCount: 1,
         amount: 5500,
@@ -414,7 +609,7 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     const consRes = await request(app)
       .put(`/api/Procurement/procurements/${procId}/consideration`)
       .set('Authorization', `Bearer ${officerToken}`)
-      .send({ considerationDate: '2026-11-14' });
+      .send({ considerationDate: '2026-11-22' });
     expect(consRes.status).toBe(200);
     const consSeqNum = parseMasterSequenceNumber(consRes.body.considerationNumber);
     expect(consSeqNum).toBe(reqSeqNum + 1);
@@ -423,7 +618,7 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     const recvRes = await request(app)
       .put(`/api/Procurement/procurements/${procId}/receiving`)
       .set('Authorization', `Bearer ${officerToken}`)
-      .send({ receiveDate: '2026-11-15' });
+      .send({ receiveDate: '2026-11-23' });
     expect(recvRes.status).toBe(200);
     const recvSeqNum = parseMasterSequenceNumber(recvRes.body.deliveryNoteNo);
     expect(recvSeqNum).toBe(consSeqNum + 1);
@@ -435,7 +630,6 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
       .send({ isLocked: true, reason: 'ตรวจรับครบถ้วน' });
     expect(lockRes.status).toBe(200);
 
-    // USER cannot unlock or edit locked document
     const userUnlockAttempt = await request(app)
       .post(`/api/Procurement/procurements/${procId}/lock`)
       .set('Authorization', `Bearer ${officerToken}`)
@@ -449,7 +643,7 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
       .send({ isLocked: false, reason: 'ผู้ดูแลระบบปลดล็อกเพื่อทดสอบ' });
     expect(unlockRes.status).toBe(200);
 
-    // [Case 22] Permanent Delete Protection: records with official PO/HO or receiving MUST NOT be permanently deleted
+    // [Case 22] Permanent Delete Protection
     const permDelProtected = await request(app)
       .delete(`/api/Procurement/procurements/${procId}/permanent`)
       .set('Authorization', `Bearer ${adminToken}`)
@@ -464,15 +658,15 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     expect(historyRes.body.history.length).toBeGreaterThanOrEqual(4);
   });
 
-  it('[Cases 28-30] handles 100 concurrent requests, concurrent sequence initialization, and transaction rollback', async () => {
-    // [Case 28] 100 Concurrent Requests
+  it('[Cases 28-30 & P0-04] handles 100 concurrent requests, sequence initialization race, deadlock retry, and transaction rollback', async () => {
+    // [Case 28] 100 Concurrent HTTP Requests
     const concurrencyCount = 100;
     const promises = Array.from({ length: concurrencyCount }, (_, idx) =>
       request(app)
         .post('/api/Procurement/procurements')
         .set('Authorization', `Bearer ${officerToken}`)
         .send({
-          requestDate: '2026-11-13',
+          requestDate: '2026-11-25',
           category: 'วัสดุสำนักงาน',
           itemCount: 1,
           amount: 100 + idx,
@@ -496,8 +690,8 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     expect(requestIds.size).toBe(concurrencyCount);
     expect(officialNumbers.size).toBe(concurrencyCount);
 
-    // [Case 29] Concurrent Sequence Initialization for a brand-new fiscal year (e.g. FY 2575) where no row exists in document_sequences yet
-    const newFyConcurrency = 20;
+    // [Case 29 / P0-04] Sequence Row Initialization Race for a brand-new fiscal year (FY 2575)
+    const newFyConcurrency = 25;
     const initSeqPromises = Array.from({ length: newFyConcurrency }, () =>
       withTransaction(async (tx) => {
         const masterNo = await generateMasterSequenceTx(tx, {
@@ -519,7 +713,29 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     expect(uniqueMasters.size).toBe(newFyConcurrency);
     expect(uniqueOfficials.size).toBe(newFyConcurrency);
 
-    // [Case 30] Transaction Rollback on error ensures sequence counter and table rows are rolled back cleanly
+    // [P0-04: Deadlock Retry Verification]
+    // Simulate a transient MySQL ER_LOCK_DEADLOCK (errno 1213) on the first 2 attempts and verify automatic retry succeeds
+    let attempts = 0;
+    const retryResult = await withTransaction(async (tx) => {
+      attempts += 1;
+      if (attempts <= 2) {
+        const deadlockErr = new Error('Deadlock found when trying to get lock; try restarting transaction') as Error & {
+          code?: string;
+          errno?: number;
+        };
+        deadlockErr.code = 'ER_LOCK_DEADLOCK';
+        deadlockErr.errno = 1213;
+        throw deadlockErr;
+      }
+      return generateMasterSequenceTx(tx, {
+        deptId: 'dept_6',
+        requestDate: '2031-10-16',
+      });
+    });
+    expect(attempts).toBe(3);
+    expect(retryResult).toMatch(/^สพ /);
+
+    // [Case 30] Transaction Rollback on non-transient error ensures sequence counter and table rows are rolled back cleanly
     const beforeRows = await dbQuery<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM procurements`);
     const countBefore = Number(beforeRows[0].cnt);
 
@@ -530,7 +746,7 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
             id, request_id, request_date, fiscal_year, category, item_count, amount,
             company, remarks, official_number, type, department_id, created_by,
             created_at, updated_at, is_deleted, is_locked
-          ) VALUES ('proc_rollback_test', 'สพ/๙๙๙๙', '2026-11-15', 2570, 'วัสดุ', 1, 100, 'Co', 'Rem', NULL, 'PURCHASE', 'dept_1', 'usr_admin', 1, 1, 0, 0)`
+          ) VALUES ('proc_rollback_test', 'สพ/๙๙๙๙', '2026-11-25', 2570, 'วัสดุ', 1, 100, 'Co', 'Rem', NULL, 'PURCHASE', 'dept_1', 'usr_admin', 1, 1, 0, 0)`
         );
         throw new Error('SIMULATED_TRANSACTION_FAILURE');
       })
@@ -548,7 +764,6 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     expect(bkpRes.status).toBe(201);
     expect(bkpRes.body.backup.checksumSha256).toHaveLength(64);
 
-    // [Case 32] Restore Preview
     const previewRes = await request(app)
       .post('/api/Procurement/backups/restore-preview')
       .set('Authorization', `Bearer ${adminToken}`)
@@ -556,7 +771,6 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     expect(previewRes.status).toBe(200);
     expect(previewRes.body.checksumValid).toBe(true);
 
-    // [Case 33] Tampered payload rejected
     const tampered = JSON.parse(JSON.stringify(bkpRes.body.payload));
     tampered.data.workGroups.push({ id: 'wg_hack', name: 'Tampered', prefix: 'XX.' });
     const badRestore = await request(app)
@@ -576,7 +790,6 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
     expect(unknownRootApi.status).toBe(404);
     expect(unknownRootApi.headers['content-type']).toMatch(/application\/json/);
 
-    // Sensitive file access attempts MUST be blocked with 403 Forbidden
     expect((await request(app).get('/.env')).status).toBe(403);
     expect((await request(app).get('/data/procurement_standalone_test.sqlite')).status).toBe(403);
     expect((await request(app).get('/Certs/server.key')).status).toBe(403);
@@ -584,9 +797,8 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Backup Suite (C
   });
 });
 
-describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & WinSW/Deploy Verification (Cases 34-40, 44-45)', () => {
+describe('Part 3: Production Hardening, HTTPS Single-Port, Fail-Closed Frontend & WinSW/Deploy Verification (P0-05 to P0-09 / Cases 34-40, 44-45)', () => {
   it('[Cases 34-36] enforces Production Database Fail-Closed, Seed Disabled, and Auto-Migration Disabled', async () => {
-    // Rejects SQLite in production
     expect(() =>
       validateProductionDatabaseEnv({
         NODE_ENV: 'production',
@@ -594,7 +806,6 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
       })
     ).toThrow(/Production requires PROCUREMENT_DB_ENGINE=mysql/);
 
-    // Rejects ALLOW_SQLITE_FALLBACK=true in production
     expect(() =>
       validateProductionDatabaseEnv({
         NODE_ENV: 'production',
@@ -603,7 +814,6 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
       })
     ).toThrow(/ALLOW_SQLITE_FALLBACK=true is strictly forbidden/);
 
-    // Rejects USE_MOCK_DATA=true in production
     expect(() =>
       validateProductionDatabaseEnv({
         NODE_ENV: 'production',
@@ -612,7 +822,6 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
       })
     ).toThrow(/USE_MOCK_DATA=true is strictly forbidden/);
 
-    // Rejects missing DB credentials in production
     expect(() =>
       validateProductionDatabaseEnv({
         NODE_ENV: 'production',
@@ -621,7 +830,6 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
       })
     ).toThrow(/Missing required production database configuration/);
 
-    // [Case 35] Rejects SKIP_INITIAL_SEED=false in production
     expect(() =>
       validateProductionDatabaseEnv({
         NODE_ENV: 'production',
@@ -633,7 +841,6 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
       })
     ).toThrow(/SKIP_INITIAL_SEED=false is forbidden/);
 
-    // [Case 36] Rejects AUTO_MIGRATE=true and AUTO_BACKFILL=true in production
     expect(() =>
       validateProductionDatabaseEnv({
         NODE_ENV: 'production',
@@ -645,7 +852,6 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
       })
     ).toThrow(/AUTO_MIGRATE=true is forbidden/);
 
-    // Passes when properly configured for production
     expect(() =>
       validateProductionDatabaseEnv({
         NODE_ENV: 'production',
@@ -659,16 +865,9 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
         AUTO_BACKFILL: 'false',
       })
     ).not.toThrow();
-
-    // Verify Read-Only Database Compatibility Report structure
-    const compatReport = await validateDatabaseCompatibility();
-    expect(compatReport.compatible).toBe(true);
-    expect(compatReport.missingTables).toHaveLength(0);
-    expect(compatReport.missingColumns).toHaveLength(0);
   });
 
   it('[Cases 37-38] enforces HTTPS Startup with valid TLS certificates and fails closed on invalid or missing certificates', async () => {
-    // [Case 38] Fails closed if HTTPS is disabled in production
     expect(() =>
       validateHttpsCredentials({
         NODE_ENV: 'production',
@@ -676,7 +875,6 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
       })
     ).toThrow(/Production requires HTTPS_ENABLED=true/);
 
-    // Fails closed if cert or key path does not exist
     expect(() =>
       validateHttpsCredentials({
         NODE_ENV: 'production',
@@ -686,7 +884,6 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
       })
     ).toThrow(/HTTPS Certificate file not found/);
 
-    // Fails closed if cert/key content is invalid PEM
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'samchuk_tls_test_'));
     const badCertPath = path.join(tmpDir, 'bad.crt');
     const badKeyPath = path.join(tmpDir, 'bad.key');
@@ -702,7 +899,6 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
       })
     ).toThrow(/Invalid PEM format/);
 
-    // [Case 37] Generate real self-signed certificate with SAN IP:10.2.0.23 and verify HTTPS server startup
     const goodCertPath = path.join(tmpDir, 'server.crt');
     const goodKeyPath = path.join(tmpDir, 'server.key');
     try {
@@ -736,46 +932,75 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
     }
   });
 
-  it('[Cases 39-40] serves Frontend under /Procurement/ base path and supports SPA refresh fallback', async () => {
+  it('[Cases 39-40 & P0-07] serves verified Frontend Bundle under /Procurement/ and fails closed (HTTP 503) if dist/index.html or referenced JS/CSS assets are missing', async () => {
     expect(normalizeFrontendBasePath('/Procurement')).toBe('/Procurement/');
     expect(normalizeFrontendBasePath('/Procurement/')).toBe('/Procurement/');
     expect(normalizeApiBasePath('/api/Procurement/')).toBe('/api/Procurement');
 
-    // Ensure dist/index.html exists for static serving test
-    const distDir = path.join(process.cwd(), 'dist');
-    const distIndex = path.join(distDir, 'index.html');
-    const hadDist = fs.existsSync(distIndex);
-    if (!hadDist) {
-      fs.mkdirSync(distDir, { recursive: true });
-      fs.writeFileSync(
-        distIndex,
-        '<!doctype html><html lang="th"><head><title>Samchuk Procurement</title></head><body><div id="root"></div></body></html>',
-        'utf8'
-      );
-    }
+    // 1. Verify real dist build artifacts exist and pass verification
+    const realDistStatus = verifyFrontendBuildArtifacts();
+    expect(realDistStatus.valid).toBe(true);
+    expect(realDistStatus.indexExists).toBe(true);
+    expect(realDistStatus.referencedAssets.length).toBeGreaterThanOrEqual(2);
+    expect(realDistStatus.missingAssets).toHaveLength(0);
 
+    // 2. Verify /Procurement/ and SPA routes serve real HTML and referenced assets return HTTP 200
     const feApp = await createApp({ attachFrontend: true, skipVite: false });
-
-    // [Case 39] /Procurement/ returns HTML 200
     const rootRes = await request(feApp).get('/Procurement/');
     expect(rootRes.status).toBe(200);
     expect(rootRes.headers['content-type']).toMatch(/text\/html/);
 
-    // [Case 40] SPA refresh on /Procurement/purchase or /Procurement/executive returns index.html
+    for (const assetUrl of realDistStatus.referencedAssets) {
+      const assetRes = await request(feApp).get(assetUrl);
+      expect(assetRes.status).toBe(200);
+    }
+
     const spaRefreshRes = await request(feApp).get('/Procurement/purchase');
     expect(spaRefreshRes.status).toBe(200);
     expect(spaRefreshRes.headers['content-type']).toMatch(/text\/html/);
+
+    // 3. [P0-07] Verify verifyFrontendBuildArtifacts fails closed if dist/index.html or referenced asset is missing
+    const brokenTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'samchuk_broken_dist_'));
+    try {
+      // Case A: Missing index.html
+      const missingIndexCheck = verifyFrontendBuildArtifacts(brokenTmpDir, false);
+      expect(missingIndexCheck.valid).toBe(false);
+      expect(missingIndexCheck.indexExists).toBe(false);
+
+      // Case B: index.html exists but references a missing JS bundle
+      fs.writeFileSync(
+        path.join(brokenTmpDir, 'index.html'),
+        '<!doctype html><html><head><script type="module" src="/Procurement/assets/missing-bundle.js"></script></head><body><div id="root"></div></body></html>',
+        'utf8'
+      );
+      const missingAssetCheck = verifyFrontendBuildArtifacts(brokenTmpDir, false);
+      expect(missingAssetCheck.valid).toBe(false);
+      expect(missingAssetCheck.indexExists).toBe(true);
+      expect(missingAssetCheck.missingAssets).toContain('/Procurement/assets/missing-bundle.js');
+    } finally {
+      fs.rmSync(brokenTmpDir, { recursive: true, force: true });
+    }
   });
 
-  it('[Cases 44-45] verifies WinSW Windows Service configuration, process isolation, and One-Click Deployment Rollback scripts', () => {
+  it('[Cases 44-45 & P0-05/P0-06/P0-08/P0-09] verifies WinSW Least-Privilege Security, XML Consistency, One-Click Deployment Rollback, and GitHub Data Protection', () => {
     const winSwXmlPath = path.resolve(process.cwd(), 'service', 'ProcurementStandalone.xml');
     expect(fs.existsSync(winSwXmlPath)).toBe(true);
     const xml = fs.readFileSync(winSwXmlPath, 'utf8');
     expect(xml).toContain('<id>ProcurementStandalone</id>');
     expect(xml).toContain('<workingdirectory>D:\\WebApps\\Procurement\\App</workingdirectory>');
+    expect(xml).toContain('<domain>NT AUTHORITY</domain>');
+    expect(xml).toContain('<user>LocalService</user>');
     expect(xml).toContain('delay="5 sec"');
     expect(xml).toContain('delay="30 sec"');
     expect(xml).toContain('delay="60 sec"');
+
+    const installPs1 = fs.readFileSync(
+      path.resolve(process.cwd(), 'scripts/install-windows-service.ps1'),
+      'utf8'
+    );
+    expect(installPs1).toContain('NT AUTHORITY\\LocalService');
+    expect(installPs1).toContain('icacls.exe');
+    expect(installPs1).toContain('$LASTEXITCODE');
 
     // Ensure NO operational or deployment script contains forbidden global kill/reset commands
     const scriptFiles = [
@@ -809,5 +1034,11 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Frontend Base Path & 
     expect(deployPs1).toContain('$CheckOnly');
     expect(deployPs1).toContain('$DryRun');
     expect(deployPs1).toContain('$ApproveMigrations');
+    expect(deployPs1).toContain('Assert-NativeExitCode');
+
+    // [P0-09] Verify no runtime databases, logs, or bun.lock exist in workspace root
+    expect(fs.existsSync(path.resolve(process.cwd(), 'bun.lock'))).toBe(false);
+    expect(fs.existsSync(path.resolve(process.cwd(), 'data'))).toBe(false);
+    expect(fs.existsSync(path.resolve(process.cwd(), 'logs'))).toBe(false);
   });
 });

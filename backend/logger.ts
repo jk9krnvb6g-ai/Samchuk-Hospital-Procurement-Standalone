@@ -20,6 +20,7 @@
  */
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 export type LogCategory = 'application' | 'error' | 'access' | 'security';
@@ -58,13 +59,15 @@ export function redactSecrets(input: any): any {
 export function getLogDir(): string {
   const configured = process.env.LOG_DIR?.trim();
   if (configured) {
-    // บน Linux/Test Sandbox หากกำหนด Path เป็น D:/... ให้แปลงเป็นโฟลเดอร์ logs ภายในโปรเจกต์เพื่อไม่ให้เกิดข้อผิดพลาด
     if (process.platform !== 'win32' && /^[A-Za-z]:[/\\]/.test(configured)) {
-      return path.resolve(process.cwd(), 'logs');
+      return path.join(os.tmpdir(), 'samchuk_procurement_logs');
     }
     return path.resolve(configured);
   }
-  return path.resolve(process.cwd(), 'logs');
+  if (process.env.NODE_ENV === 'test' || process.env.VITEST) {
+    return path.join(os.tmpdir(), 'samchuk_procurement_test_logs');
+  }
+  return path.join(os.tmpdir(), 'samchuk_procurement_logs');
 }
 
 function rotateLogIfNeeded(filePath: string): void {

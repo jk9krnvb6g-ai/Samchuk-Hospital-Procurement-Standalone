@@ -50,16 +50,43 @@ export interface DbTransaction {
   execute(sql: string, params?: any[]): Promise<{ affectedRows: number }>;
 }
 
+export interface ColumnSchemaSpec {
+  allowedTypes: string[];
+  nullable: boolean;
+  minLength?: number;
+  numericPrecision?: number;
+  numericScale?: number;
+}
+
+export interface TableSchemaSpec {
+  primaryKey: string[];
+  uniqueIndexes: string[][];
+  requiredIndexes: string[][];
+  columns: Record<string, ColumnSchemaSpec>;
+}
+
 /**
- * โครงสร้างรายงานผลการตรวจสอบความเข้ากันได้ของฐานข้อมูล (Read-Only Schema Compatibility Report)
+ * โครงสร้างรายงานผลการตรวจสอบความเข้ากันได้ของฐานข้อมูลแบบละเอียด (P0-03 Strict Schema Compatibility Report)
  */
 export interface DatabaseCompatibilityReport {
   compatible: boolean;
   engine: 'mysql' | 'sqlite';
   databaseName: string;
   checkedAt: string;
+  criticalBlockers: string[];
+  warnings: string[];
   missingTables: string[];
   missingColumns: Array<{ table: string; column: string }>;
+  typeMismatches: string[];
+  nullabilityMismatches: string[];
+  primaryKeyIssues: string[];
+  uniqueIndexIssues: string[];
+  missingIndexes: string[];
+  engineIssues: string[];
+  charsetIssues: string[];
+  collationIssues: string[];
+  transactionCompatible: boolean;
+  sequenceCompositePkValid: boolean;
   engineWarnings: string[];
   charsetWarnings: string[];
   summaryCounts?: {
@@ -70,129 +97,221 @@ export interface DatabaseCompatibilityReport {
 }
 
 /**
- * บัญชีรายชื่อตารางและคอลัมน์ที่จำเป็นต้องมีในฐานข้อมูล
+ * ข้อมูลจำเพาะของโครงสร้างตารางฐานข้อมูลแบบเข้มงวด (P0-03 Strict Schema Specification)
  */
-export const REQUIRED_SCHEMA_DEFINITION: Record<string, string[]> = {
-  work_groups: ['id', 'name', 'prefix', 'is_active', 'created_at', 'updated_at'],
-  departments: [
-    'id',
-    'name',
-    'prefix',
-    'request_prefix',
-    'work_group_id',
-    'is_active',
-    'created_at',
-    'updated_at',
-  ],
-  procurement_categories: [
-    'id',
-    'name',
-    'department_id',
-    'is_active',
-    'created_at',
-    'updated_at',
-  ],
-  users: [
-    'id',
-    'username',
-    'password',
-    'name',
-    'email',
-    'role',
-    'department_id',
-    'status',
-    'provider_id',
-    'position',
-    'license_no',
-    'approved_by',
-    'approved_at',
-    'created_at',
-    'updated_at',
-  ],
-  procurements: [
-    'id',
-    'request_id',
-    'request_date',
-    'fiscal_year',
-    'category',
-    'item_count',
-    'amount',
-    'company',
-    'remarks',
-    'official_number',
-    'type',
-    'department_id',
-    'created_by',
-    'created_at',
-    'updated_at',
-    'is_deleted',
-    'deleted_at',
-    'deleted_by',
-    'delete_reason',
-    'is_locked',
-    'locked_at',
-    'locked_by',
-    'lock_reason',
-  ],
-  considerations: [
-    'id',
-    'procurement_id',
-    'request_id',
-    'consideration_number',
-    'consideration_date',
-    'created_by',
-    'created_at',
-    'updated_at',
-  ],
-  receivings: [
-    'id',
-    'procurement_id',
-    'request_id',
-    'delivery_note_no',
-    'receive_date',
-    'created_by',
-    'created_at',
-    'updated_at',
-  ],
-  audit_logs: [
-    'id',
-    'timestamp',
-    'user_id',
-    'user_name',
-    'action',
-    'record_id',
-    'request_id',
-    'details',
-    'changes',
-  ],
-  document_sequences: [
-    'scope_type',
-    'fiscal_year',
-    'scope_key',
-    'current_seq',
-    'updated_at',
-  ],
-  sessions: [
-    'token_hash',
-    'user_id',
-    'expires_at',
-    'created_at',
-    'revoked_at',
-    'ip_address',
-    'user_agent',
-  ],
-  app_settings: ['setting_key', 'setting_value', 'updated_at', 'updated_by'],
-  backup_history: [
-    'id',
-    'filename',
-    'created_at',
-    'created_by',
-    'checksum_sha256',
-    'size_bytes',
-    'record_counts',
-    'notes',
-  ],
+export const STRICT_SCHEMA_SPEC: Record<string, TableSchemaSpec> = {
+  work_groups: {
+    primaryKey: ['id'],
+    uniqueIndexes: [],
+    requiredIndexes: [],
+    columns: {
+      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      name: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
+      prefix: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 10 },
+      is_active: { allowedTypes: ['tinyint', 'int', 'integer', 'smallint'], nullable: false },
+      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+    },
+  },
+  departments: {
+    primaryKey: ['id'],
+    uniqueIndexes: [],
+    requiredIndexes: [['work_group_id']],
+    columns: {
+      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      name: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
+      prefix: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 10 },
+      request_prefix: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 20 },
+      work_group_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      is_active: { allowedTypes: ['tinyint', 'int', 'integer', 'smallint'], nullable: false },
+      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+    },
+  },
+  procurement_categories: {
+    primaryKey: ['id'],
+    uniqueIndexes: [],
+    requiredIndexes: [['department_id']],
+    columns: {
+      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      name: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
+      department_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      is_active: { allowedTypes: ['tinyint', 'int', 'integer', 'smallint'], nullable: false },
+      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+    },
+  },
+  users: {
+    primaryKey: ['id'],
+    uniqueIndexes: [['username']],
+    requiredIndexes: [['department_id'], ['status', 'role']],
+    columns: {
+      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      username: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
+      password: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 60 },
+      name: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
+      email: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 100 },
+      role: { allowedTypes: ['enum', 'varchar', 'text'], nullable: false },
+      department_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      status: { allowedTypes: ['enum', 'varchar', 'text'], nullable: false },
+      provider_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 50 },
+      position: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 50 },
+      license_no: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 50 },
+      approved_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      approved_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: true },
+      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+    },
+  },
+  procurements: {
+    primaryKey: ['id'],
+    uniqueIndexes: [],
+    requiredIndexes: [
+      ['type', 'fiscal_year', 'is_deleted'],
+      ['request_date'],
+      ['request_id'],
+      ['department_id'],
+    ],
+    columns: {
+      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      request_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
+      request_date: { allowedTypes: ['varchar', 'text', 'date'], nullable: false, minLength: 10 },
+      fiscal_year: { allowedTypes: ['int', 'integer', 'smallint'], nullable: false },
+      category: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
+      item_count: { allowedTypes: ['int', 'integer'], nullable: false },
+      amount: {
+        allowedTypes: ['decimal', 'numeric', 'real', 'double'],
+        nullable: true,
+        numericPrecision: 15,
+        numericScale: 2,
+      },
+      company: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 100 },
+      remarks: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: true },
+      official_number: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 50 },
+      type: { allowedTypes: ['enum', 'varchar', 'text'], nullable: false },
+      department_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      created_by: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      is_deleted: { allowedTypes: ['tinyint', 'int', 'integer', 'smallint'], nullable: false },
+      deleted_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: true },
+      deleted_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      delete_reason: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: true },
+      is_locked: { allowedTypes: ['tinyint', 'int', 'integer', 'smallint'], nullable: false },
+      locked_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: true },
+      locked_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      lock_reason: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: true },
+    },
+  },
+  considerations: {
+    primaryKey: ['id'],
+    uniqueIndexes: [['procurement_id']],
+    requiredIndexes: [['request_id'], ['consideration_date']],
+    columns: {
+      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      procurement_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      request_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
+      consideration_number: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
+      consideration_date: { allowedTypes: ['varchar', 'text', 'date'], nullable: false, minLength: 10 },
+      created_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+    },
+  },
+  receivings: {
+    primaryKey: ['id'],
+    uniqueIndexes: [['procurement_id']],
+    requiredIndexes: [['request_id'], ['receive_date']],
+    columns: {
+      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      procurement_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      request_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
+      delivery_note_no: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
+      receive_date: { allowedTypes: ['varchar', 'text', 'date'], nullable: false, minLength: 10 },
+      created_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+    },
+  },
+  audit_logs: {
+    primaryKey: ['id'],
+    uniqueIndexes: [],
+    requiredIndexes: [['timestamp'], ['record_id'], ['action']],
+    columns: {
+      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      timestamp: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      user_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      user_name: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
+      action: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 20 },
+      record_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      request_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 50 },
+      details: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: false },
+      changes: { allowedTypes: ['json', 'text', 'mediumtext', 'longtext', 'varchar'], nullable: true },
+    },
+  },
+  document_sequences: {
+    primaryKey: ['scope_type', 'fiscal_year', 'scope_key'],
+    uniqueIndexes: [],
+    requiredIndexes: [],
+    columns: {
+      scope_type: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      fiscal_year: { allowedTypes: ['int', 'integer', 'smallint'], nullable: false },
+      scope_key: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
+      current_seq: { allowedTypes: ['int', 'integer', 'bigint'], nullable: false },
+      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+    },
+  },
+  sessions: {
+    primaryKey: ['token_hash'],
+    uniqueIndexes: [],
+    requiredIndexes: [['user_id'], ['expires_at']],
+    columns: {
+      token_hash: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 64 },
+      user_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      expires_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      revoked_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: true },
+      ip_address: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      user_agent: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 100 },
+    },
+  },
+  app_settings: {
+    primaryKey: ['setting_key'],
+    uniqueIndexes: [],
+    requiredIndexes: [],
+    columns: {
+      setting_key: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
+      setting_value: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: false },
+      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      updated_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+    },
+  },
+  backup_history: {
+    primaryKey: ['id'],
+    uniqueIndexes: [],
+    requiredIndexes: [],
+    columns: {
+      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      filename: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
+      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      created_by: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
+      checksum_sha256: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 64 },
+      size_bytes: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      record_counts: { allowedTypes: ['json', 'text', 'mediumtext', 'longtext', 'varchar'], nullable: false },
+      notes: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: true },
+    },
+  },
 };
+
+/**
+ * บัญชีรายชื่อตารางและคอลัมน์ที่จำเป็นต้องมีในฐานข้อมูล (สร้างจาก STRICT_SCHEMA_SPEC)
+ */
+export const REQUIRED_SCHEMA_DEFINITION: Record<string, string[]> = Object.fromEntries(
+  Object.entries(STRICT_SCHEMA_SPEC).map(([table, spec]) => [
+    table,
+    Object.keys(spec.columns),
+  ])
+);
 
 class AsyncMutex {
   private queue: Promise<void> = Promise.resolve();
@@ -288,14 +407,46 @@ export function validateProductionDatabaseEnv(env: NodeJS.ProcessEnv = process.e
 }
 
 /**
- * ตรวจสอบโครงสร้างตารางและคอลัมน์ในฐานข้อมูลแบบ Read-Only 100%
- * ไม่มีการแก้ไขโครงสร้างตารางหรือข้อมูลใดๆ ทั้งสิ้น
+ * ตรวจสอบว่ามี Index (หรือ Prefix ของ Composite Index) ที่ครอบคลุมคอลัมน์ตามลำดับที่กำหนดหรือไม่
+ */
+function hasMatchingIndex(
+  indexList: Array<{ unique: boolean; columns: string[] }>,
+  requiredCols: string[],
+  mustBeUnique: boolean
+): boolean {
+  const reqLower = requiredCols.map((c) => c.toLowerCase());
+  return indexList.some((idx) => {
+    if (mustBeUnique && !idx.unique) return false;
+    if (idx.columns.length < reqLower.length) return false;
+    if (mustBeUnique && idx.columns.length !== reqLower.length) return false;
+    for (let i = 0; i < reqLower.length; i++) {
+      if (idx.columns[i].toLowerCase() !== reqLower[i]) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * ตรวจสอบโครงสร้างตาราง คอลัมน์ ชนิดข้อมูล ความยาว ความแม่นยำทศนิยม NULL Constraint,
+ * Primary Key, Composite PK ของตารางลำดับเลข, Unique Index, Secondary Index,
+ * Storage Engine (InnoDB), Charset และ Collation แบบ Read-Only 100% (P0-03)
  */
 export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibilityReport> {
+  const criticalBlockers: string[] = [];
+  const warnings: string[] = [];
   const missingTables: string[] = [];
   const missingColumns: Array<{ table: string; column: string }> = [];
-  const engineWarnings: string[] = [];
-  const charsetWarnings: string[] = [];
+  const typeMismatches: string[] = [];
+  const nullabilityMismatches: string[] = [];
+  const primaryKeyIssues: string[] = [];
+  const uniqueIndexIssues: string[] = [];
+  const missingIndexes: string[] = [];
+  const engineIssues: string[] = [];
+  const charsetIssues: string[] = [];
+  const collationIssues: string[] = [];
+  let transactionCompatible = true;
+  let sequenceCompositePkValid = true;
+
   const dbName =
     activeEngine === 'mysql'
       ? process.env.PROCUREMENT_DB_NAME || 'unknown_mysql_db'
@@ -320,45 +471,169 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
     }
 
     const [colRows] = await mysqlPool.query<mysql.RowDataPacket[]>(
-      `SELECT TABLE_NAME, COLUMN_NAME
+      `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE,
+              CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE,
+              CHARACTER_SET_NAME, COLLATION_NAME, COLUMN_KEY
        FROM INFORMATION_SCHEMA.COLUMNS
-       WHERE TABLE_SCHEMA = DATABASE()`
+       WHERE TABLE_SCHEMA = DATABASE()
+       ORDER BY TABLE_NAME, ORDINAL_POSITION`
     );
 
-    const colsByTable = new Map<string, Set<string>>();
+    const colsByTable = new Map<string, Map<string, mysql.RowDataPacket>>();
     for (const row of colRows) {
       const tName = String(row.TABLE_NAME).toLowerCase();
       const cName = String(row.COLUMN_NAME).toLowerCase();
       if (!colsByTable.has(tName)) {
-        colsByTable.set(tName, new Set());
+        colsByTable.set(tName, new Map());
       }
-      colsByTable.get(tName)!.add(cName);
+      colsByTable.get(tName)!.set(cName, row);
     }
 
-    for (const [reqTable, reqCols] of Object.entries(REQUIRED_SCHEMA_DEFINITION)) {
-      const tableMeta = existingTables.get(reqTable.toLowerCase());
+    const [statRows] = await mysqlPool.query<mysql.RowDataPacket[]>(
+      `SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME
+       FROM INFORMATION_SCHEMA.STATISTICS
+       WHERE TABLE_SCHEMA = DATABASE()
+       ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX`
+    );
+
+    const indexesByTable = new Map<
+      string,
+      Map<string, { unique: boolean; columns: string[] }>
+    >();
+    for (const row of statRows) {
+      const tName = String(row.TABLE_NAME).toLowerCase();
+      const idxName = String(row.INDEX_NAME);
+      const colName = String(row.COLUMN_NAME).toLowerCase();
+      const isUnique = Number(row.NON_UNIQUE) === 0;
+      if (!indexesByTable.has(tName)) {
+        indexesByTable.set(tName, new Map());
+      }
+      const tIdx = indexesByTable.get(tName)!;
+      if (!tIdx.has(idxName)) {
+        tIdx.set(idxName, { unique: isUnique, columns: [] });
+      }
+      tIdx.get(idxName)!.columns.push(colName);
+    }
+
+    for (const [reqTable, spec] of Object.entries(STRICT_SCHEMA_SPEC)) {
+      const tLower = reqTable.toLowerCase();
+      const tableMeta = existingTables.get(tLower);
       if (!tableMeta) {
         missingTables.push(reqTable);
+        criticalBlockers.push(`Missing required table: ${reqTable}`);
+        if (reqTable === 'document_sequences') {
+          sequenceCompositePkValid = false;
+        }
         continue;
       }
-      if (tableMeta.engine && tableMeta.engine.toUpperCase() !== 'INNODB') {
-        engineWarnings.push(
-          `Table "${reqTable}" uses storage engine "${tableMeta.engine}" instead of transactional InnoDB.`
-        );
-      }
-      if (
-        tableMeta.collation &&
-        !tableMeta.collation.toLowerCase().startsWith('utf8mb4')
-      ) {
-        charsetWarnings.push(
-          `Table "${reqTable}" uses collation "${tableMeta.collation}" instead of utf8mb4.`
-        );
+
+      // 1. Storage Engine & Transaction Compatibility (InnoDB Required)
+      const engineUpper = tableMeta.engine.toUpperCase();
+      if (engineUpper !== 'INNODB') {
+        transactionCompatible = false;
+        const msg = `Table "${reqTable}" uses storage engine "${tableMeta.engine}" instead of transactional InnoDB.`;
+        engineIssues.push(msg);
+        criticalBlockers.push(msg);
       }
 
-      const actualCols = colsByTable.get(reqTable.toLowerCase()) || new Set();
-      for (const reqCol of reqCols) {
-        if (!actualCols.has(reqCol.toLowerCase())) {
+      // 2. Table Charset & Collation (utf8mb4 Required for Thai numerals & text)
+      const collationLower = tableMeta.collation.toLowerCase();
+      if (!collationLower.startsWith('utf8mb4')) {
+        const msg = `Table "${reqTable}" uses non-utf8mb4 collation "${tableMeta.collation}".`;
+        charsetIssues.push(msg);
+        collationIssues.push(msg);
+        criticalBlockers.push(msg);
+      } else if (collationLower !== 'utf8mb4_unicode_ci' && collationLower !== 'utf8mb4_0900_ai_ci') {
+        const warnMsg = `Table "${reqTable}" uses collation "${tableMeta.collation}" (recommended: utf8mb4_unicode_ci).`;
+        collationIssues.push(warnMsg);
+        warnings.push(warnMsg);
+      }
+
+      // 3. Columns: Existence, Data Types, Length, Numeric Precision/Scale, NULL Constraints
+      const actualCols = colsByTable.get(tLower) || new Map();
+      for (const [reqCol, colSpec] of Object.entries(spec.columns)) {
+        const cLower = reqCol.toLowerCase();
+        const colRow = actualCols.get(cLower);
+        if (!colRow) {
           missingColumns.push({ table: reqTable, column: reqCol });
+          criticalBlockers.push(`Missing required column: ${reqTable}.${reqCol}`);
+          continue;
+        }
+
+        const dataType = String(colRow.DATA_TYPE || '').toLowerCase();
+        if (!colSpec.allowedTypes.includes(dataType)) {
+          const msg = `Column ${reqTable}.${reqCol} has incompatible data type "${dataType}" (expected one of: ${colSpec.allowedTypes.join(', ')}).`;
+          typeMismatches.push(msg);
+          criticalBlockers.push(msg);
+        }
+
+        if (
+          colSpec.minLength !== undefined &&
+          dataType === 'varchar' &&
+          colRow.CHARACTER_MAXIMUM_LENGTH !== null &&
+          Number(colRow.CHARACTER_MAXIMUM_LENGTH) < colSpec.minLength
+        ) {
+          const msg = `Column ${reqTable}.${reqCol} VARCHAR length (${colRow.CHARACTER_MAXIMUM_LENGTH}) is smaller than minimum required (${colSpec.minLength}).`;
+          typeMismatches.push(msg);
+          criticalBlockers.push(msg);
+        }
+
+        if (
+          colSpec.numericPrecision !== undefined &&
+          (dataType === 'decimal' || dataType === 'numeric')
+        ) {
+          const prec = Number(colRow.NUMERIC_PRECISION ?? 0);
+          const scale = Number(colRow.NUMERIC_SCALE ?? 0);
+          if (prec < colSpec.numericPrecision || (colSpec.numericScale !== undefined && scale !== colSpec.numericScale)) {
+            const msg = `Column ${reqTable}.${reqCol} DECIMAL precision/scale (${prec},${scale}) does not match required (${colSpec.numericPrecision},${colSpec.numericScale ?? 0}).`;
+            typeMismatches.push(msg);
+            criticalBlockers.push(msg);
+          }
+        }
+
+        const actualNullable = String(colRow.IS_NULLABLE || '').toUpperCase() === 'YES';
+        if (colSpec.nullable !== actualNullable) {
+          const msg = `Column ${reqTable}.${reqCol} NULL constraint mismatch: is_nullable=${actualNullable}, expected=${colSpec.nullable}.`;
+          nullabilityMismatches.push(msg);
+          criticalBlockers.push(msg);
+        }
+      }
+
+      // 4. Primary Key & Sequence Composite Primary Key
+      const tIndexesMap = indexesByTable.get(tLower) || new Map();
+      const pkEntry = tIndexesMap.get('PRIMARY');
+      const expectedPk = spec.primaryKey.map((c: string) => c.toLowerCase());
+      const actualPk = pkEntry ? pkEntry.columns.map((c: string) => c.toLowerCase()) : [];
+
+      const pkMatches =
+        actualPk.length === expectedPk.length &&
+        expectedPk.every((col, i) => actualPk[i] === col);
+
+      if (!pkMatches) {
+        const msg = `Table "${reqTable}" primary key [${actualPk.join(', ')}] does not match required primary key [${expectedPk.join(', ')}].`;
+        primaryKeyIssues.push(msg);
+        criticalBlockers.push(msg);
+        if (reqTable === 'document_sequences') {
+          sequenceCompositePkValid = false;
+        }
+      }
+
+      // 5. Unique Indexes
+      const allTableIndexes = Array.from(tIndexesMap.values());
+      for (const reqUnique of spec.uniqueIndexes) {
+        if (!hasMatchingIndex(allTableIndexes, reqUnique, true)) {
+          const msg = `Table "${reqTable}" is missing required UNIQUE index on (${reqUnique.join(', ')}).`;
+          uniqueIndexIssues.push(msg);
+          criticalBlockers.push(msg);
+        }
+      }
+
+      // 6. Required Secondary Indexes
+      for (const reqIdx of spec.requiredIndexes) {
+        if (!hasMatchingIndex(allTableIndexes, reqIdx, false)) {
+          const msg = `Table "${reqTable}" is missing required index on (${reqIdx.join(', ')}).`;
+          missingIndexes.push(msg);
+          criticalBlockers.push(msg);
         }
       }
     }
@@ -368,25 +643,110 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
       .all() as Array<{ name: string }>;
     const existingTables = new Set(tableRows.map((r) => r.name.toLowerCase()));
 
-    for (const [reqTable, reqCols] of Object.entries(REQUIRED_SCHEMA_DEFINITION)) {
-      if (!existingTables.has(reqTable.toLowerCase())) {
+    for (const [reqTable, spec] of Object.entries(STRICT_SCHEMA_SPEC)) {
+      const tLower = reqTable.toLowerCase();
+      if (!existingTables.has(tLower)) {
         missingTables.push(reqTable);
+        criticalBlockers.push(`Missing required table: ${reqTable}`);
+        if (reqTable === 'document_sequences') {
+          sequenceCompositePkValid = false;
+        }
         continue;
       }
+
       const colInfo = sqliteDb
         .prepare(`PRAGMA table_info(${reqTable})`)
-        .all() as Array<{ name: string }>;
-      const actualCols = new Set(colInfo.map((c) => c.name.toLowerCase()));
-      for (const reqCol of reqCols) {
-        if (!actualCols.has(reqCol.toLowerCase())) {
+        .all() as Array<{
+        name: string;
+        type: string;
+        notnull: number;
+        pk: number;
+      }>;
+
+      const actualCols = new Map<
+        string,
+        { name: string; type: string; notnull: number; pk: number }
+      >();
+      for (const c of colInfo) {
+        actualCols.set(c.name.toLowerCase(), c);
+      }
+
+      for (const [reqCol, colSpec] of Object.entries(spec.columns)) {
+        const cInfo = actualCols.get(reqCol.toLowerCase());
+        if (!cInfo) {
           missingColumns.push({ table: reqTable, column: reqCol });
+          criticalBlockers.push(`Missing required column: ${reqTable}.${reqCol}`);
+          continue;
+        }
+        // In SQLite, single-column PRIMARY KEY without explicit NOT NULL can report notnull=0 unless declared NOT NULL
+        const isPkCol = cInfo.pk > 0;
+        const actualNullable = isPkCol ? false : cInfo.notnull === 0;
+        if (colSpec.nullable !== actualNullable) {
+          const msg = `Column ${reqTable}.${reqCol} NULL constraint mismatch: is_nullable=${actualNullable}, expected=${colSpec.nullable}.`;
+          nullabilityMismatches.push(msg);
+          criticalBlockers.push(msg);
+        }
+      }
+
+      // Check SQLite Primary Key order
+      const pkCols = colInfo
+        .filter((c) => c.pk > 0)
+        .sort((a, b) => a.pk - b.pk)
+        .map((c) => c.name.toLowerCase());
+      const expectedPk = spec.primaryKey.map((c) => c.toLowerCase());
+      const pkMatches =
+        pkCols.length === expectedPk.length &&
+        expectedPk.every((col, i) => pkCols[i] === col);
+      if (!pkMatches) {
+        const msg = `Table "${reqTable}" primary key [${pkCols.join(', ')}] does not match required primary key [${expectedPk.join(', ')}].`;
+        primaryKeyIssues.push(msg);
+        criticalBlockers.push(msg);
+        if (reqTable === 'document_sequences') {
+          sequenceCompositePkValid = false;
+        }
+      }
+
+      // Check SQLite Unique & Secondary Indexes
+      const idxList = sqliteDb
+        .prepare(`PRAGMA index_list(${reqTable})`)
+        .all() as Array<{ name: string; unique: number }>;
+      const allTableIndexes: Array<{ unique: boolean; columns: string[] }> = [
+        { unique: true, columns: pkCols },
+      ];
+      for (const idx of idxList) {
+        const info = sqliteDb
+          .prepare(`PRAGMA index_info("${idx.name}")`)
+          .all() as Array<{ seqno: number; name: string }>;
+        const cols = info
+          .sort((a, b) => a.seqno - b.seqno)
+          .map((x) => x.name.toLowerCase());
+        allTableIndexes.push({ unique: idx.unique === 1, columns: cols });
+      }
+
+      for (const reqUnique of spec.uniqueIndexes) {
+        if (!hasMatchingIndex(allTableIndexes, reqUnique, true)) {
+          const msg = `Table "${reqTable}" is missing required UNIQUE index on (${reqUnique.join(', ')}).`;
+          uniqueIndexIssues.push(msg);
+          criticalBlockers.push(msg);
+        }
+      }
+
+      for (const reqIdx of spec.requiredIndexes) {
+        if (!hasMatchingIndex(allTableIndexes, reqIdx, false)) {
+          const msg = `Table "${reqTable}" is missing required index on (${reqIdx.join(', ')}).`;
+          missingIndexes.push(msg);
+          criticalBlockers.push(msg);
         }
       }
     }
+  } else {
+    criticalBlockers.push('Database connection is not initialized.');
+    transactionCompatible = false;
+    sequenceCompositePkValid = false;
   }
 
   let summaryCounts: DatabaseCompatibilityReport['summaryCounts'] | undefined;
-  const compatible = missingTables.length === 0 && missingColumns.length === 0;
+  const compatible = criticalBlockers.length === 0;
 
   if (compatible) {
     try {
@@ -410,10 +770,22 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
     engine: activeEngine,
     databaseName: dbName,
     checkedAt: new Date().toISOString(),
+    criticalBlockers,
+    warnings,
     missingTables,
     missingColumns,
-    engineWarnings,
-    charsetWarnings,
+    typeMismatches,
+    nullabilityMismatches,
+    primaryKeyIssues,
+    uniqueIndexIssues,
+    missingIndexes,
+    engineIssues,
+    charsetIssues,
+    collationIssues,
+    transactionCompatible,
+    sequenceCompositePkValid,
+    engineWarnings: engineIssues,
+    charsetWarnings: [...charsetIssues, ...collationIssues],
     summaryCounts,
   };
 
@@ -432,30 +804,21 @@ async function rawQuery<T = DbRow>(sql: string, params: any[] = []): Promise<T[]
 }
 
 /**
- * ฟังก์ชันเริ่มต้นการเชื่อมต่อฐานข้อมูล (Database Startup)
- * - ในโหมด Production: เชื่อมต่อ MySQL ที่มีอยู่แล้ว และตรวจ Schema แบบ Read-Only เท่านั้น (Fail-Closed)
- * - ในโหมด Development / Test: รองรับ SQLite หรือ MySQL และรัน Migration/Seed เฉพาะเมื่อไม่ได้ถูกปิดไว้
+ * เชื่อมต่อฐานข้อมูลอย่างเดียวโดยไม่รัน Migration, Seed, Backfill หรือบล็อก Schema (P0-02 Step 1: Connect Database Only)
  */
-export async function initDatabase(customSqlitePath?: string): Promise<void> {
-  if (dbInitialized && !customSqlitePath) return;
-
+export async function connectDatabaseOnly(customSqlitePath?: string): Promise<'mysql' | 'sqlite'> {
   const isProd = process.env.NODE_ENV === 'production';
-
-  // 1. บังคับตรวจสอบกฎความปลอดภัย Production Fail-Closed
   if (isProd) {
     validateProductionDatabaseEnv(process.env);
   }
 
   const requestedEngine = (process.env.PROCUREMENT_DB_ENGINE || '').toLowerCase();
-  const autoMigrateAllowed =
-    !isProd && process.env.AUTO_MIGRATE !== 'false';
-  const seedAllowed =
-    !isProd && process.env.SKIP_INITIAL_SEED !== 'true';
-  const backfillAllowed =
-    !isProd && process.env.AUTO_BACKFILL !== 'false';
 
-  // 2. กรณีเชื่อมต่อฐานข้อมูล MySQL / MariaDB
-  if (!customSqlitePath && requestedEngine === 'mysql' && process.env.PROCUREMENT_DB_HOST) {
+  if (requestedEngine === 'mysql' && process.env.PROCUREMENT_DB_HOST) {
+    if (mysqlPool && activeEngine === 'mysql') {
+      dbInitialized = true;
+      return 'mysql';
+    }
     try {
       const pool = mysql.createPool({
         host: process.env.PROCUREMENT_DB_HOST,
@@ -464,7 +827,8 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
         password: process.env.PROCUREMENT_DB_PASSWORD || '',
         database: process.env.PROCUREMENT_DB_NAME || 'procurement_standalone_test',
         waitForConnections: true,
-        connectionLimit: Number(process.env.PROCUREMENT_DB_CONNECTION_LIMIT || 10),
+        connectionLimit: Number(process.env.PROCUREMENT_DB_POOL_LIMIT || process.env.PROCUREMENT_DB_CONNECTION_LIMIT || 10),
+        connectTimeout: Number(process.env.PROCUREMENT_DB_CONNECT_TIMEOUT_MS || 10000),
         charset: 'utf8mb4',
         decimalNumbers: false,
       });
@@ -473,36 +837,7 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
       mysqlPool = pool;
       activeEngine = 'mysql';
       dbInitialized = true;
-
-      if (autoMigrateAllowed) {
-        await runSafeMigrations();
-      }
-
-      const compat = await validateDatabaseCompatibility();
-      if (!compat.compatible) {
-        logger.error('Database schema compatibility check failed', compat);
-        throw new Error(
-          `[FAIL-CLOSED] Database schema is incompatible. Missing tables: [${compat.missingTables.join(
-            ', '
-          )}], Missing columns: [${compat.missingColumns
-            .map((c) => `${c.table}.${c.column}`)
-            .join(', ')}]`
-        );
-      }
-
-      if (seedAllowed) {
-        await seedInitialTestEnvironmentIfEmpty();
-      }
-      if (backfillAllowed) {
-        await backfillOtherOfficialNumbersIfNeeded();
-      }
-
-      logger.info('Connected to MySQL database and verified schema compatibility', {
-        engine: 'mysql',
-        host: process.env.PROCUREMENT_DB_HOST,
-        database: process.env.PROCUREMENT_DB_NAME,
-      });
-      return;
+      return 'mysql';
     } catch (err: any) {
       dbInitialized = false;
       if (mysqlPool) {
@@ -515,13 +850,11 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
       }
       if (isProd || process.env.ALLOW_SQLITE_FALLBACK === 'false') {
         throw new Error(
-          `[FAIL-CLOSED] MySQL connection or schema validation failed (${
-            err?.message || 'unknown error'
-          }). Refusing to start or fallback to SQLite.`
+          `[FAIL-CLOSED] MySQL connection failed (${err?.message || 'unknown error'}). Refusing to fallback to SQLite.`
         );
       }
       console.warn(
-        `[Database] MySQL at ${process.env.PROCUREMENT_DB_HOST} not reachable in local sandbox; using transactional SQLite database for development/testing.`
+        `[Database] MySQL at ${process.env.PROCUREMENT_DB_HOST} not reachable in local sandbox; falling back to SQLite for development.`
       );
     }
   }
@@ -532,11 +865,15 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
     );
   }
 
-  // 3. กรณี Development / Automated Testing ด้วย SQLite 3
+  if (sqliteDb && activeEngine === 'sqlite' && !customSqlitePath) {
+    dbInitialized = true;
+    return 'sqlite';
+  }
+
   const dbFilePath =
     customSqlitePath ||
     process.env.PROCUREMENT_SQLITE_PATH ||
-    path.resolve(process.cwd(), 'data', 'procurement_standalone_test.sqlite');
+    ':memory:';
 
   if (dbFilePath !== ':memory:') {
     const dir = path.dirname(dbFilePath);
@@ -551,17 +888,40 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
   sqliteDb.pragma('busy_timeout = 5000');
   activeEngine = 'sqlite';
   dbInitialized = true;
+  return 'sqlite';
+}
+
+/**
+ * ฟังก์ชันเริ่มต้นการเชื่อมต่อฐานข้อมูลสำหรับแอปพลิเคชัน (Database Startup)
+ * - ในโหมด Production: เชื่อมต่อ MySQL ที่มีอยู่แล้ว และตรวจ Schema แบบ Read-Only เท่านั้น (Fail-Closed)
+ *   ห้ามรัน Migration, Seed หรือ Backfill อัตโนมัติเด็ดขาด
+ * - ในโหมด Development / Test: รองรับ SQLite หรือ MySQL และรัน Migration/Seed เฉพาะเมื่อไม่ได้ถูกปิดไว้
+ */
+export async function initDatabase(customSqlitePath?: string): Promise<void> {
+  if (dbInitialized && !customSqlitePath) return;
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (isProd) {
+    validateProductionDatabaseEnv(process.env);
+  }
+
+  const autoMigrateAllowed = !isProd && process.env.AUTO_MIGRATE !== 'false';
+  const seedAllowed = !isProd && process.env.SKIP_INITIAL_SEED !== 'true';
+  const backfillAllowed = !isProd && process.env.AUTO_BACKFILL !== 'false';
+
+  await connectDatabaseOnly(customSqlitePath);
 
   if (autoMigrateAllowed) {
-    await runSafeMigrations();
+    await runSafeMigrations({ approved: true });
   }
 
   const compat = await validateDatabaseCompatibility();
   if (!compat.compatible) {
     dbInitialized = false;
+    logger.error('Database schema compatibility check failed', compat);
     throw new Error(
-      `[FAIL-CLOSED] Database schema is incompatible. Missing tables: [${compat.missingTables.join(
-        ', '
+      `[FAIL-CLOSED] Database schema is incompatible. Critical blockers: [${compat.criticalBlockers.join(
+        ' | '
       )}]`
     );
   }
@@ -571,6 +931,14 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
   }
   if (backfillAllowed) {
     await backfillOtherOfficialNumbersIfNeeded();
+  }
+
+  if (activeEngine === 'mysql') {
+    logger.info('Connected to MySQL database and verified strict schema compatibility', {
+      engine: 'mysql',
+      host: process.env.PROCUREMENT_DB_HOST,
+      database: process.env.PROCUREMENT_DB_NAME,
+    });
   }
 }
 
@@ -598,12 +966,53 @@ export async function closeDatabase(): Promise<void> {
 }
 
 /**
- * รีเซ็ตฐานข้อมูลสำหรับการทดสอบอัตโนมัติ (ห้ามรันในโหมด Production เด็ดขาด)
+ * รีเซ็ตฐานข้อมูลสำหรับการทดสอบอัตโนมัติ (P0-04: ห้ามเปลี่ยน MySQL ไปใช้ SQLite ในสภาพแวดล้อมทดสอบ MySQL)
  */
 export async function resetTestDatabase(sqlitePath = ':memory:'): Promise<void> {
   if (process.env.NODE_ENV === 'production') {
     throw new Error('[FAIL-CLOSED] resetTestDatabase is forbidden in production.');
   }
+
+  const requestedEngine = (process.env.PROCUREMENT_DB_ENGINE || '').toLowerCase();
+  if (requestedEngine === 'mysql' && process.env.PROCUREMENT_DB_HOST) {
+    await connectDatabaseOnly();
+    if (activeEngine !== 'mysql') {
+      throw new Error('[FAIL-CLOSED] Expected activeEngine=mysql in MySQL test environment.');
+    }
+    await runSafeMigrations({ approved: true });
+
+    // ล้างข้อมูลทดสอบเดิมตามลำดับ Foreign Key เพื่อเริ่มชุดทดสอบบน MySQL จริงอย่างสะอาด
+    const tablesToClear = [
+      'receivings',
+      'considerations',
+      'procurements',
+      'audit_logs',
+      'sessions',
+      'document_sequences',
+      'backup_history',
+      'app_settings',
+      'users',
+      'procurement_categories',
+      'departments',
+      'work_groups',
+    ];
+    for (const tbl of tablesToClear) {
+      await dbExecute(`DELETE FROM ${tbl}`);
+    }
+
+    const compat = await validateDatabaseCompatibility();
+    if (!compat.compatible) {
+      throw new Error(
+        `[FAIL-CLOSED] MySQL test schema incompatible after migration: ${compat.criticalBlockers.join(' | ')}`
+      );
+    }
+
+    if (process.env.SKIP_INITIAL_SEED !== 'true') {
+      await seedInitialTestEnvironmentIfEmpty();
+    }
+    return;
+  }
+
   await closeDatabase();
   await initDatabase(sqlitePath);
 }
@@ -635,7 +1044,7 @@ export async function dbExecute(
 /**
  * ตรวจสอบว่า Error จากฐานข้อมูลเป็น Deadlock หรือ Lock Wait Timeout ชั่วคราวที่สามารถ Retry ได้หรือไม่
  */
-function isTransientLockError(err: any): boolean {
+export function isTransientLockError(err: any): boolean {
   const code = String(err?.code || '');
   const errno = Number(err?.errno || 0);
   return (
@@ -699,63 +1108,80 @@ export async function withTransaction<T>(
 
   return txMutex.runExclusive(async () => {
     if (!sqliteDb) throw new Error('SQLite database not initialized');
-    sqliteDb.exec('BEGIN IMMEDIATE TRANSACTION');
-    try {
-      const tx: DbTransaction = {
-        query: async <R = DbRow>(sql: string, params: any[] = []) => {
-          const stmt = sqliteDb!.prepare(normalizeSqlForSqlite(sql));
-          return stmt.all(...params) as R[];
-        },
-        execute: async (sql: string, params: any[] = []) => {
-          const stmt = sqliteDb!.prepare(normalizeSqlForSqlite(sql));
-          const info = stmt.run(...params);
-          return { affectedRows: info.changes };
-        },
-      };
-      const result = await fn(tx);
-      sqliteDb.exec('COMMIT');
-      return result;
-    } catch (err) {
-      if (sqliteDb.inTransaction) {
-        sqliteDb.exec('ROLLBACK');
+    const maxAttempts = 5;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      sqliteDb.exec('BEGIN IMMEDIATE TRANSACTION');
+      try {
+        const tx: DbTransaction = {
+          query: async <R = DbRow>(sql: string, params: any[] = []) => {
+            const stmt = sqliteDb!.prepare(normalizeSqlForSqlite(sql));
+            return stmt.all(...params) as R[];
+          },
+          execute: async (sql: string, params: any[] = []) => {
+            const stmt = sqliteDb!.prepare(normalizeSqlForSqlite(sql));
+            const info = stmt.run(...params);
+            return { affectedRows: info.changes };
+          },
+        };
+        const result = await fn(tx);
+        sqliteDb.exec('COMMIT');
+        return result;
+      } catch (err: any) {
+        if (sqliteDb.inTransaction) {
+          sqliteDb.exec('ROLLBACK');
+        }
+        if (attempt < maxAttempts && isTransientLockError(err)) {
+          const backoffMs = 10 * attempt;
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+        throw err;
       }
-      throw err;
     }
+    throw new Error('Transaction retry limit exceeded');
   });
 }
 
 /**
- * สร้างโครงสร้างตารางฐานข้อมูลทั้ง 12 ตารางอย่างปลอดภัย (Safe Non-Destructive Schema Migration)
- * หมายเหตุ: ในโหมด Production ฟังก์ชันนี้จะไม่ถูกรันอัตโนมัติตอน Startup แต่จะรันผ่าน `scripts/db-migrate.ts --approve-migrations`
+ * คืนรายการคำสั่ง SQL ทั้งหมดของ Migration Plan สำหรับแสดงในโหมด Dry-Run และรันในโหมด Approved (P0-02)
  */
-export async function runSafeMigrations(): Promise<void> {
-  const statements = [
+export function getMigrationPlan(engine: 'mysql' | 'sqlite' = activeEngine): {
+  version: string;
+  tableStatements: string[];
+  indexStatements: Array<{ table: string; indexName: string; sql: string }>;
+} {
+  const tableSuffix =
+    engine === 'mysql'
+      ? ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
+      : '';
+
+  const tableStatements = [
     `CREATE TABLE IF NOT EXISTS work_groups (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       name VARCHAR(255) NOT NULL,
       prefix VARCHAR(30) NULL,
-      is_active INTEGER NOT NULL DEFAULT 1,
+      is_active TINYINT(1) NOT NULL DEFAULT 1,
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS departments (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       name VARCHAR(255) NOT NULL,
       prefix VARCHAR(50) NULL,
       request_prefix VARCHAR(100) NULL,
       work_group_id VARCHAR(50) NULL,
-      is_active INTEGER NOT NULL DEFAULT 1,
+      is_active TINYINT(1) NOT NULL DEFAULT 1,
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS procurement_categories (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       name VARCHAR(255) NOT NULL,
       department_id VARCHAR(50) NULL,
-      is_active INTEGER NOT NULL DEFAULT 1,
+      is_active TINYINT(1) NOT NULL DEFAULT 1,
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS users (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       username VARCHAR(100) NOT NULL UNIQUE,
@@ -772,14 +1198,14 @@ export async function runSafeMigrations(): Promise<void> {
       approved_at BIGINT NULL,
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS procurements (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       request_id VARCHAR(100) NOT NULL,
       request_date VARCHAR(20) NOT NULL,
-      fiscal_year INTEGER NOT NULL,
+      fiscal_year INT NOT NULL,
       category VARCHAR(255) NOT NULL,
-      item_count INTEGER NOT NULL DEFAULT 1,
+      item_count INT NOT NULL DEFAULT 1,
       amount DECIMAL(15, 2) NULL DEFAULT NULL,
       company VARCHAR(255) NULL,
       remarks TEXT NULL,
@@ -789,15 +1215,15 @@ export async function runSafeMigrations(): Promise<void> {
       created_by VARCHAR(50) NOT NULL,
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL,
-      is_deleted INTEGER NOT NULL DEFAULT 0,
+      is_deleted TINYINT(1) NOT NULL DEFAULT 0,
       deleted_at BIGINT NULL,
       deleted_by VARCHAR(100) NULL,
       delete_reason TEXT NULL,
-      is_locked INTEGER NOT NULL DEFAULT 0,
+      is_locked TINYINT(1) NOT NULL DEFAULT 0,
       locked_at BIGINT NULL,
       locked_by VARCHAR(100) NULL,
       lock_reason TEXT NULL
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS considerations (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       procurement_id VARCHAR(50) NOT NULL UNIQUE,
@@ -807,7 +1233,7 @@ export async function runSafeMigrations(): Promise<void> {
       created_by VARCHAR(50) NULL,
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS receivings (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       procurement_id VARCHAR(50) NOT NULL UNIQUE,
@@ -817,7 +1243,7 @@ export async function runSafeMigrations(): Promise<void> {
       created_by VARCHAR(50) NULL,
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS audit_logs (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       timestamp BIGINT NOT NULL,
@@ -827,16 +1253,16 @@ export async function runSafeMigrations(): Promise<void> {
       record_id VARCHAR(50) NULL,
       request_id VARCHAR(100) NULL,
       details TEXT NOT NULL,
-      changes TEXT NULL
-    )`,
+      changes JSON NULL
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS document_sequences (
       scope_type VARCHAR(50) NOT NULL,
-      fiscal_year INTEGER NOT NULL,
+      fiscal_year INT NOT NULL,
       scope_key VARCHAR(120) NOT NULL,
-      current_seq INTEGER NOT NULL DEFAULT 0,
+      current_seq INT NOT NULL DEFAULT 0,
       updated_at BIGINT NOT NULL,
       PRIMARY KEY (scope_type, fiscal_year, scope_key)
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS sessions (
       token_hash VARCHAR(128) NOT NULL PRIMARY KEY,
       user_id VARCHAR(50) NOT NULL,
@@ -845,13 +1271,13 @@ export async function runSafeMigrations(): Promise<void> {
       revoked_at BIGINT NULL,
       ip_address VARCHAR(64) NULL,
       user_agent VARCHAR(255) NULL
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS app_settings (
       setting_key VARCHAR(100) NOT NULL PRIMARY KEY,
       setting_value TEXT NOT NULL,
       updated_at BIGINT NOT NULL,
       updated_by VARCHAR(50) NULL
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS backup_history (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       filename VARCHAR(255) NOT NULL,
@@ -859,25 +1285,161 @@ export async function runSafeMigrations(): Promise<void> {
       created_by VARCHAR(100) NOT NULL,
       checksum_sha256 VARCHAR(64) NOT NULL,
       size_bytes BIGINT NOT NULL,
-      record_counts TEXT NOT NULL,
+      record_counts JSON NOT NULL,
       notes TEXT NULL
-    )`,
+    )${tableSuffix}`,
     `CREATE TABLE IF NOT EXISTS schema_migrations (
       version VARCHAR(100) NOT NULL PRIMARY KEY,
       applied_at BIGINT NOT NULL,
       checksum VARCHAR(64) NOT NULL
-    )`,
+    )${tableSuffix}`,
   ];
 
-  for (const stmt of statements) {
+  const indexStatements: Array<{ table: string; indexName: string; sql: string }> = [
+    {
+      table: 'departments',
+      indexName: 'idx_departments_work_group',
+      sql: 'CREATE INDEX idx_departments_work_group ON departments (work_group_id)',
+    },
+    {
+      table: 'procurement_categories',
+      indexName: 'idx_categories_department',
+      sql: 'CREATE INDEX idx_categories_department ON procurement_categories (department_id)',
+    },
+    {
+      table: 'users',
+      indexName: 'idx_users_department',
+      sql: 'CREATE INDEX idx_users_department ON users (department_id)',
+    },
+    {
+      table: 'users',
+      indexName: 'idx_users_status_role',
+      sql: 'CREATE INDEX idx_users_status_role ON users (status, role)',
+    },
+    {
+      table: 'procurements',
+      indexName: 'idx_procurements_type_fy',
+      sql: 'CREATE INDEX idx_procurements_type_fy ON procurements (type, fiscal_year, is_deleted)',
+    },
+    {
+      table: 'procurements',
+      indexName: 'idx_procurements_req_date',
+      sql: 'CREATE INDEX idx_procurements_req_date ON procurements (request_date)',
+    },
+    {
+      table: 'procurements',
+      indexName: 'idx_procurements_req_id',
+      sql: 'CREATE INDEX idx_procurements_req_id ON procurements (request_id)',
+    },
+    {
+      table: 'procurements',
+      indexName: 'idx_procurements_dept',
+      sql: 'CREATE INDEX idx_procurements_dept ON procurements (department_id)',
+    },
+    {
+      table: 'considerations',
+      indexName: 'idx_considerations_req_id',
+      sql: 'CREATE INDEX idx_considerations_req_id ON considerations (request_id)',
+    },
+    {
+      table: 'considerations',
+      indexName: 'idx_considerations_date',
+      sql: 'CREATE INDEX idx_considerations_date ON considerations (consideration_date)',
+    },
+    {
+      table: 'receivings',
+      indexName: 'idx_receivings_req_id',
+      sql: 'CREATE INDEX idx_receivings_req_id ON receivings (request_id)',
+    },
+    {
+      table: 'receivings',
+      indexName: 'idx_receivings_date',
+      sql: 'CREATE INDEX idx_receivings_date ON receivings (receive_date)',
+    },
+    {
+      table: 'audit_logs',
+      indexName: 'idx_audit_timestamp',
+      sql: 'CREATE INDEX idx_audit_timestamp ON audit_logs (timestamp)',
+    },
+    {
+      table: 'audit_logs',
+      indexName: 'idx_audit_record_id',
+      sql: 'CREATE INDEX idx_audit_record_id ON audit_logs (record_id)',
+    },
+    {
+      table: 'audit_logs',
+      indexName: 'idx_audit_action',
+      sql: 'CREATE INDEX idx_audit_action ON audit_logs (action)',
+    },
+    {
+      table: 'sessions',
+      indexName: 'idx_sessions_user',
+      sql: 'CREATE INDEX idx_sessions_user ON sessions (user_id)',
+    },
+    {
+      table: 'sessions',
+      indexName: 'idx_sessions_expires',
+      sql: 'CREATE INDEX idx_sessions_expires ON sessions (expires_at)',
+    },
+  ];
+
+  return {
+    version: '001_schema_init',
+    tableStatements,
+    indexStatements,
+  };
+}
+
+/**
+ * สร้างโครงสร้างตารางฐานข้อมูลทั้ง 12 ตารางและ Indexes อย่างปลอดภัย (Safe Non-Destructive Schema Migration)
+ * หมายเหตุ: ในโหมด Production ฟังก์ชันนี้จะไม่ถูกรันอัตโนมัติตอน Startup แต่ต้องระบุ `approved: true` เท่านั้น
+ */
+export async function runSafeMigrations(options?: { approved?: boolean }): Promise<void> {
+  if (process.env.NODE_ENV === 'production' && options?.approved !== true) {
+    throw new Error(
+      '[FAIL-CLOSED] Automatic schema migration is strictly forbidden in production. Pass --approve-migrations via scripts/db-migrate.ts.'
+    );
+  }
+
+  const plan = getMigrationPlan(activeEngine);
+
+  for (const stmt of plan.tableStatements) {
     if (activeEngine === 'mysql' && mysqlPool) {
       await mysqlPool.execute(stmt);
     } else if (sqliteDb) {
-      sqliteDb.exec(stmt);
+      sqliteDb.exec(stmt.replace(/\bJSON\b/g, 'TEXT'));
     }
   }
 
-  const migrationVersion = '001_schema_init';
+  if (activeEngine === 'mysql' && mysqlPool) {
+    const [existingIdxRows] = await mysqlPool.query<mysql.RowDataPacket[]>(
+      `SELECT DISTINCT TABLE_NAME, INDEX_NAME
+       FROM INFORMATION_SCHEMA.STATISTICS
+       WHERE TABLE_SCHEMA = DATABASE()`
+    );
+    const existingIdxSet = new Set(
+      existingIdxRows.map(
+        (r) => `${String(r.TABLE_NAME).toLowerCase()}.${String(r.INDEX_NAME).toLowerCase()}`
+      )
+    );
+
+    for (const idx of plan.indexStatements) {
+      const key = `${idx.table.toLowerCase()}.${idx.indexName.toLowerCase()}`;
+      if (!existingIdxSet.has(key)) {
+        await mysqlPool.execute(idx.sql);
+      }
+    }
+  } else if (sqliteDb) {
+    for (const idx of plan.indexStatements) {
+      const sqliteIdxSql = idx.sql.replace(
+        /^CREATE INDEX /i,
+        'CREATE INDEX IF NOT EXISTS '
+      );
+      sqliteDb.exec(sqliteIdxSql);
+    }
+  }
+
+  const migrationVersion = plan.version;
   const checksum = crypto.createHash('sha256').update(migrationVersion).digest('hex');
   if (activeEngine === 'mysql' && mysqlPool) {
     await mysqlPool.execute(

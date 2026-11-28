@@ -1,7 +1,8 @@
 # =============================================================================
-# Samchuk Hospital Procurement Standalone — Start Service Script
+# Samchuk Hospital Procurement Standalone — Start Service Script (V1.1)
 # File: scripts/start-service.ps1
 # Controls ONLY ProcurementStandalone. Never touches Sam_Att or other services.
+# Validates WinSW XML consistency and Port 4102 ownership before starting.
 # =============================================================================
 
 param(
@@ -15,6 +16,18 @@ $ErrorActionPreference = "Stop"
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if (-not $svc) {
     throw "Service '$ServiceName' is not installed. Run scripts/install-windows-service.ps1 first."
+}
+
+$serviceXmlPath = "$InstallRoot\Service\$ServiceName.xml"
+if (Test-Path $serviceXmlPath) {
+    [xml]$xmlDoc = Get-Content -Path $serviceXmlPath -Raw
+    if ($xmlDoc.service.id -ne $ServiceName) {
+        throw "[FAIL-CLOSED] WinSW XML <id> '$($xmlDoc.service.id)' does not match ServiceName '$ServiceName'."
+    }
+    $portEnvNode = $xmlDoc.service.env | Where-Object { $_.name -eq 'PORT' }
+    if ($portEnvNode -and ([int]$portEnvNode.value -ne $Port)) {
+        throw "[FAIL-CLOSED] WinSW XML PORT '$($portEnvNode.value)' does not match requested Port '$Port'."
+    }
 }
 
 if ($svc.Status -eq 'Running') {

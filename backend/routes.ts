@@ -471,6 +471,152 @@ async function fetchHydratedProcurements(options?: {
 //    - /health/version : ตรวจสอบเวอร์ชันของระบบ, Build Version, Git Commit และ Timestamp
 // ============================================================================
 
+export interface FrontendBuildArtifactReport {
+  valid: boolean;
+  indexExists: boolean;
+  referencedAssets: string[];
+  missingAssets: string[];
+  error?: string;
+}
+
+/**
+ * ตรวจสอบว่าไฟล์ dist/index.html และไฟล์ JavaScript / CSS Assets ที่อ้างอิงอยู่มีอยู่จริงบนดิสก์ (P0-07)
+ * ห้ามส่ง Empty HTML พร้อม HTTP 200 เพื่อให้ Health Check ผ่านโดยไม่มี Build จริง
+ */
+export function verifyFrontendBuildArtifacts(
+  customDistDir?: string,
+  requireAssets = process.env.NODE_ENV === 'production'
+): FrontendBuildArtifactReport {
+  const distDir = customDistDir || path.join(process.cwd(), 'dist');
+  const indexHtmlPath = path.join(distDir, 'index.html');
+
+  if (!fs.existsSync(indexHtmlPath)) {
+    return {
+      valid: false,
+      indexExists: false,
+      referencedAssets: [],
+      missingAssets: [],
+      error: `Missing dist/index.html at ${indexHtmlPath}`,
+    };
+  }
+
+  let html = '';
+  try {
+    html = fs.readFileSync(indexHtmlPath, 'utf8');
+  } catch (err: any) {
+    return {
+      valid: false,
+      indexExists: false,
+      referencedAssets: [],
+      missingAssets: [],
+      error: `Unable to read dist/index.html: ${err?.message || 'read error'}`,
+    };
+  }
+
+  const assetRegex =
+    /<(?:script\b[^>]*?\bsrc|link\b[^>]*?\brel=["']stylesheet["'][^>]*?\bhref|link\b[^>]*?\bhref=["'][^"']+\.css["'])=["']([^"']+)["']/gi;
+  const scriptSrcRegex = /<script\b[^>]*?\bsrc=["']([^"']+)["']/gi;
+  const cssHrefRegex = /<link\b[^>]*?\bhref=["']([^"']+\.css(?:\?[^"']*)?)["']/gi;
+
+  const rawRefs = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = scriptSrcRegex.exec(html)) !== null) {
+    if (m[1]) rawRefs.add(m[1]);
+  }
+  while ((m = cssHrefRegex.exec(html)) !== null) {
+    if (m[1]) rawRefs.add(m[1]);
+  }
+  while ((m = assetRegex.exec(html)) !== null) {
+    if (m[1]) rawRefs.add(m[1]);
+  }
+
+  const referencedAssets: string[] = [];
+  const missingAssets: string[] = [];
+  const feBase = (process.env.FRONTEND_BASE_PATH || '/Procurement/').replace(/\/+$/, '');
+
+  for (const ref of rawRefs) {
+    if (/^(https?:)?\/\//i.test(ref) || ref.startsWith('data:')) continue;
+    const cleanRef = ref.split('?')[0].split('#')[0];
+    referencedAssets.push(cleanRef);
+
+    let relPath = cleanRef;
+    if (feBase && relPath.toLowerCase().startsWith(feBase.toLowerCase() + '/')) {
+      relPath = relPath.slice(feBase.length + 1);
+    } else if (relPath.toLowerCase().startsWith('/procurement/')) {
+      relPath = relPath.slice('/procurement/'.length);
+    } else if (relPath.startsWith('/')) {
+      relPath = relPath.slice(1);
+    } else if (relPath.startsWith('./')) {
+      relPath = relPath.slice(2);
+    }
+
+    const resolvedAsset = path.resolve(distDir, relPath);
+    if (
+      !resolvedAsset.startsWith(path.resolve(distDir)) ||
+      !fs.existsSync(resolvedAsset)
+    ) {
+      missingAssets.push(cleanRef);
+    }
+  }
+
+  if (requireAssets && referencedAssets.length === 0) {
+    return {
+      valid: false,
+      indexExists: true,
+      referencedAssets,
+      missingAssets,
+      error: 'dist/index.html does not reference any compiled JS/CSS assets.',
+    };
+  }
+
+  if (missingAssets.length > 0) {
+    return {
+      valid: false,
+      indexExists: true,
+      referencedAssets,
+      missingAssets,
+      error: `Missing referenced frontend asset files in dist/: ${missingAssets.join(', ')}`,
+    };
+  }
+
+  return {
+    valid: true,
+    indexExists: true,
+    referencedAssets,
+    missingAssets: [],
+  };
+}
+
+function resolveReleaseIdentity(): {
+  gitCommit: string;
+  buildVersion: string;
+  buildTimestamp: string;
+} {
+  let gitCommit = process.env.GIT_COMMIT || '';
+  let buildVersion = process.env.BUILD_VERSION || '';
+  let buildTimestamp = process.env.BUILD_TIMESTAMP || '';
+
+  const metaPath = path.join(process.cwd(), 'release_metadata.json');
+  if (fs.existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (!gitCommit && meta.gitCommit) gitCommit = String(meta.gitCommit);
+      if (!buildVersion && meta.buildVersion) buildVersion = String(meta.buildVersion);
+      if (!buildTimestamp && (meta.deployedAt || meta.backedUpAt)) {
+        buildTimestamp = String(meta.deployedAt || meta.backedUpAt);
+      }
+    } catch {
+      // ignore metadata parse error
+    }
+  }
+
+  return {
+    gitCommit: gitCommit || 'production-hardening-v1.1',
+    buildVersion: buildVersion || '2.0.0-production-fix-v1.1',
+    buildTimestamp: buildTimestamp || '2026-11-28T00:00:00.000Z',
+  };
+}
+
 router.get('/health', (_req: Request, res: Response) => {
   res.json({
     status: 'UP',
@@ -495,15 +641,30 @@ router.get('/health/live', (_req: Request, res: Response) => {
 
 router.get('/health/ready', async (_req: Request, res: Response) => {
   try {
+    const isProd = process.env.NODE_ENV === 'production';
+    const engine = getActiveDbEngine();
     await dbQuery(`SELECT 1 AS ok`);
     const compat = await validateDatabaseCompatibility();
-    if (!compat.compatible) {
+    const feCheck = verifyFrontendBuildArtifacts(undefined, isProd);
+    const engineValid = !isProd || engine === 'mysql';
+    const frontendReady = isProd ? feCheck.valid : true;
+
+    if (!compat.compatible || !engineValid || !frontendReady) {
       res.status(503).json({
         status: 'NOT_READY',
         healthy: false,
+        service: 'ProcurementStandalone',
         databaseConnected: true,
-        schemaCompatible: false,
-        databaseEngine: getActiveDbEngine(),
+        databaseEngine: engine,
+        schemaCompatible: compat.compatible,
+        transactionCompatible: compat.transactionCompatible,
+        sequenceCompositePkValid: compat.sequenceCompositePkValid,
+        criticalBlockersCount: compat.criticalBlockers.length,
+        warningsCount: compat.warnings.length,
+        frontendReady: feCheck.valid,
+        frontendReferencedAssets: feCheck.referencedAssets,
+        missingFrontendAssets: feCheck.missingAssets,
+        pid: process.pid,
         timestamp: new Date().toISOString(),
       });
       return;
@@ -512,15 +673,24 @@ router.get('/health/ready', async (_req: Request, res: Response) => {
     res.status(200).json({
       status: 'READY',
       healthy: true,
+      service: 'ProcurementStandalone',
       databaseConnected: true,
+      databaseEngine: engine,
       schemaCompatible: true,
-      databaseEngine: getActiveDbEngine(),
+      transactionCompatible: compat.transactionCompatible,
+      sequenceCompositePkValid: compat.sequenceCompositePkValid,
+      criticalBlockersCount: 0,
+      warningsCount: compat.warnings.length,
+      frontendReady: feCheck.valid,
+      frontendReferencedAssets: feCheck.referencedAssets,
+      pid: process.pid,
       timestamp: new Date().toISOString(),
     });
   } catch {
     res.status(503).json({
       status: 'NOT_READY',
       healthy: false,
+      service: 'ProcurementStandalone',
       databaseConnected: false,
       schemaCompatible: false,
       error: 'Database connectivity or readiness check failed',
@@ -530,16 +700,22 @@ router.get('/health/ready', async (_req: Request, res: Response) => {
 });
 
 router.get('/health/version', (_req: Request, res: Response) => {
+  const identity = resolveReleaseIdentity();
+  const feCheck = verifyFrontendBuildArtifacts(undefined, false);
   res.status(200).json({
     status: 'OK',
     service: 'ProcurementStandalone',
     applicationVersion: process.env.APP_VERSION || '2.0.0',
-    buildVersion: process.env.BUILD_VERSION || '2.0.0-production-hardening-v1',
-    gitCommit: process.env.GIT_COMMIT || 'production-hardening-v1',
-    buildTimestamp: process.env.BUILD_TIMESTAMP || '2026-11-27T00:00:00.000Z',
+    buildVersion: identity.buildVersion,
+    gitCommit: identity.gitCommit,
+    buildTimestamp: identity.buildTimestamp,
     nodeVersion: process.version,
+    databaseEngine: getActiveDbEngine(),
     frontendBasePath: process.env.FRONTEND_BASE_PATH || '/Procurement/',
     apiBasePath: process.env.API_BASE_PATH || '/api/Procurement',
+    frontendAssetsValid: feCheck.valid,
+    referencedAssetsCount: feCheck.referencedAssets.length,
+    pid: process.pid,
     timestamp: new Date().toISOString(),
   });
 });
@@ -3160,18 +3336,22 @@ router.put(
 // ============================================================================
 
 function getBackupDir(): string {
-  // ในโหมด Automated Test ให้แยกโฟลเดอร์ Backup ไปที่ Temp Directory เพื่อไม่ให้สร้างไฟล์ค้างใน Git Repository
+  // ในโหมด Automated Test หรือเมื่อไม่ได้รันบน Windows Server ให้แยกโฟลเดอร์ Backup ไปที่ Temp Directory
+  // เพื่อป้องกันไม่ให้สร้างไฟล์สำรองข้อมูลหรือโฟลเดอร์ data/ ค้างใน Git Repository (P0-09)
   if (process.env.NODE_ENV === 'test' && !process.env.BACKUP_DIR) {
     return path.join(os.tmpdir(), 'samchuk_procurement_test_backups');
   }
   const configured = process.env.BACKUP_DIR?.trim();
   if (configured) {
     if (process.platform !== 'win32' && /^[A-Za-z]:[/\\]/.test(configured)) {
-      return path.resolve(process.cwd(), 'data', 'backups');
+      return path.join(os.tmpdir(), 'samchuk_procurement_backups');
     }
     return path.resolve(configured);
   }
-  return path.resolve(process.cwd(), 'data', 'backups');
+  if (process.platform === 'win32') {
+    return 'D:\\Backups\\Procurement';
+  }
+  return path.join(os.tmpdir(), 'samchuk_procurement_backups');
 }
 
 function ensureBackupDir(): string {

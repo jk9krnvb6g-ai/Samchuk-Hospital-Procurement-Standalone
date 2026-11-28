@@ -30,9 +30,16 @@ import tls from 'tls';
 import { createServer as createViteServer } from 'vite';
 import { closeDatabase, getActiveDbEngine, initDatabase } from './db';
 import { logger } from './logger';
-import procurementRouter from './routes';
+import procurementRouter, { verifyFrontendBuildArtifacts } from './routes';
 
-dotenv.config();
+const customEnvPath = process.env.PROCUREMENT_ENV_FILE?.trim();
+if (customEnvPath && fs.existsSync(customEnvPath)) {
+  dotenv.config({ path: customEnvPath });
+} else {
+  dotenv.config();
+}
+
+export { verifyFrontendBuildArtifacts };
 
 export interface HttpsCredentials {
   cert: string;
@@ -62,8 +69,8 @@ export function validateHttpsCredentials(
     return null;
   }
 
-  const certPath = env.HTTPS_CERT_PATH?.trim();
-  const keyPath = env.HTTPS_KEY_PATH?.trim();
+  const certPath = (env.HTTPS_CERT_PATH || env.SSL_CERT_PATH || '').trim();
+  const keyPath = (env.HTTPS_KEY_PATH || env.SSL_KEY_PATH || '').trim();
 
   if (!certPath || !keyPath) {
     throw new Error(
@@ -159,6 +166,7 @@ const BLOCKED_PATH_REGEX =
 export async function createApp(options?: {
   attachFrontend?: boolean;
   skipVite?: boolean;
+  distPath?: string;
 }) {
   await initDatabase();
 
@@ -257,10 +265,23 @@ export async function createApp(options?: {
     options?.attachFrontend !== false && options?.skipVite !== true;
 
   if (shouldServeFrontend) {
-    const distPath = path.join(process.cwd(), 'dist');
+    const distPath = options?.distPath || path.join(process.cwd(), 'dist');
     const distIndexHtml = path.join(distPath, 'index.html');
+    const isProd = process.env.NODE_ENV === 'production';
+
+    // P0-07: ในโหมด Production หาก dist/index.html หรือไฟล์ JS/CSS ที่อ้างอิงไม่มีอยู่จริง ต้อง Fail-Closed ทันที
+    if (isProd) {
+      const feCheck = verifyFrontendBuildArtifacts(distPath, true);
+      if (!feCheck.valid) {
+        throw new Error(
+          `[FAIL-CLOSED] Production frontend build verification failed: ${feCheck.error}`
+        );
+      }
+    }
+
     const useStaticDist =
-      process.env.NODE_ENV === 'production' ||
+      isProd ||
+      Boolean(options?.distPath) ||
       (process.env.NODE_ENV === 'test' && fs.existsSync(distIndexHtml));
 
     if (!useStaticDist) {
@@ -283,17 +304,20 @@ export async function createApp(options?: {
       }
 
       // SPA Fallback สำหรับทุกหน้าภายใต้ `/Procurement/*` และ `/`
+      // P0-07: ห้ามส่ง Empty HTML พร้อม HTTP 200 หาก dist/index.html หรือ Assets หายไป ต้องตอบ HTTP 503 เสมอ
       const sendSpaIndex = (_req: Request, res: Response) => {
-        if (fs.existsSync(distIndexHtml)) {
-          res.sendFile(distIndexHtml);
-        } else {
-          res
-            .status(200)
-            .type('html')
-            .send(
-              '<!doctype html><html lang="th"><head><meta charset="utf-8"><title>Samchuk Hospital Procurement Standalone</title></head><body><div id="root"></div></body></html>'
-            );
+        const check = verifyFrontendBuildArtifacts(distPath, isProd);
+        if (!check.valid) {
+          res.status(503).json({
+            success: false,
+            code: 'FRONTEND_BUILD_UNAVAILABLE',
+            message: 'ไม่พบไฟล์ Frontend Build (dist/index.html หรือ JS/CSS Assets) บนเซิร์ฟเวอร์',
+            details: check.error,
+            missingAssets: check.missingAssets,
+          });
+          return;
         }
+        res.sendFile(distIndexHtml);
       };
 
       app.get(`${frontendMountPath}/*`, sendSpaIndex);
@@ -310,7 +334,7 @@ export async function createApp(options?: {
  */
 export async function createProtocolServer(
   env: NodeJS.ProcessEnv = process.env,
-  options?: { attachFrontend?: boolean; skipVite?: boolean }
+  options?: { attachFrontend?: boolean; skipVite?: boolean; distPath?: string }
 ): Promise<{
   server: http.Server | https.Server;
   protocol: 'http' | 'https';
@@ -318,6 +342,14 @@ export async function createProtocolServer(
   port: number;
 }> {
   const creds = validateHttpsCredentials(env);
+  if (env.NODE_ENV === 'production' && options?.attachFrontend !== false && options?.skipVite !== true) {
+    const feCheck = verifyFrontendBuildArtifacts(options?.distPath, true);
+    if (!feCheck.valid) {
+      throw new Error(
+        `[FAIL-CLOSED] Production startup blocked: ${feCheck.error}`
+      );
+    }
+  }
   const app = await createApp(options);
   const host = env.HOST || '0.0.0.0';
   const defaultPort = env.NODE_ENV === 'production' ? 4102 : 3000;
