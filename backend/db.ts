@@ -3,18 +3,22 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * ============================================================================
- * [BACKEND] ระบบจัดการฐานข้อมูลและเครื่องยนต์ออกเลขทะเบียนอัตโนมัติ (Database & Sequence Engine)
- * ระบบทะเบียนคุมพัสดุ โรงพยาบาลสามชุก จังหวัดสุพรรณบุรี (Standalone Edition)
+ * [BACKEND] ระบบจัดการฐานข้อมูล ความปลอดภัยระดับ Production และเครื่องยนต์ออกเลขทะเบียน
+ * ระบบทะเบียนคุมพัสดุ โรงพยาบาลสามชุก จังหวัดสุพรรณบุรี (Standalone Production Hardening V1.0)
  * ============================================================================
  *
- * ไฟล์นี้ทำหน้าที่หลัก 4 ส่วนสำหรับฝั่ง Backend:
- * 1. เชื่อมต่อฐานข้อมูลแบบ Dual-Engine: รองรับทั้ง SQLite 3 (WAL Mode) และ MySQL/MariaDB
- * 2. จัดการธุรกรรมแบบปลอดภัย (Atomic Transaction ด้วย AsyncMutex) ป้องกันการออกเลขซ้ำ
- *    เมื่อเจ้าหน้าที่กดบันทึกพร้อมกันหลายเครื่อง (Zero Race Condition)
- * 3. สร้างและอัปเดตโครงสร้างตารางทั้ง 12 ตารางอัตโนมัติ (Safe Schema Migration)
- * 4. คำนวณและออกเลขทะเบียนราชการ 2 ระบบ:
- *    - Unified Master Sequence (เลขไทย): เลขคำขอ, เลขรายงานขอซื้อ/จ้าง, เลขใบตรวจรับ
- *    - Official Number (เลขอารบิก): เลขสั่งซื้อ (PO), เลขสั่งจ้าง (HO), เลขอ้างอิง (OTHER)
+ * คุณสมบัติสำคัญระดับ Production (Phase 5 & Phase 6):
+ * 1. แยกขั้นตอน Startup ออกจาก Migration/Seed/Backfill อย่างเด็ดขาด:
+ *    - ในโหมด Production (`NODE_ENV=production`) ระบบจะทำงานแบบ Fail-Closed:
+ *      * บังคับใช้ `PROCUREMENT_DB_ENGINE=mysql` เท่านั้น (ห้าม Fallback ไป SQLite และห้ามใช้ Mock Data)
+ *      * ห้ามรัน Auto-Migration, Auto-Seed หรือ Auto-Backfill ระหว่างเริ่มต้นระบบ
+ *      * ตรวจสอบโครงสร้างตารางและคอลัมน์แบบ Read-Only ผ่าน `INFORMATION_SCHEMA`
+ *      * หาก Schema ไม่ตรงกับที่ระบบต้องการ จะหยุดทำงานทันทีพร้อมสร้าง Compatibility Report
+ * 2. ความปลอดภัยในการออกเลขทะเบียนพร้อมกันบน MySQL (Database-Level Concurrency Safety):
+ *    - ใช้ `INSERT IGNORE INTO document_sequences` เพื่อสร้างแถวลำดับเริ่มต้นแบบ Atomic
+ *      ก่อนสั่ง `SELECT current_seq ... FOR UPDATE` ป้องกันปัญหา Gap Lock Deadlock เมื่อยังไม่มีแถวเริ่มต้น
+ *    - รองรับการลองใหม่อัตโนมัติ (Automatic Deadlock/Lock-Wait Retry) เมื่อเกิด `ER_LOCK_DEADLOCK` (1213)
+ *    - ไม่ลดค่า `current_seq` และไม่นำเลขทะเบียนที่ถูกลบกลับมาใช้ซ้ำ (No Deleted Number Reuse)
  */
 
 import Database from 'better-sqlite3';
@@ -35,28 +39,161 @@ import {
   shouldIssueOfficialNumber,
 } from '../src/shared/numbering';
 import { RecordType } from '../src/types';
+import { logger } from './logger';
 
-/**
- * โครงสร้างแถวข้อมูลทั่วไปที่ดึงมาจากฐานข้อมูล
- */
 export interface DbRow {
   [key: string]: any;
 }
 
-/**
- * อินเทอร์เฟซสำหรับอ็อบเจกต์ Transaction ที่ส่งเข้าไปใน `withTransaction(async (tx) => ...)`
- * ช่วยให้โค้ดสามารถรันคำสั่ง SQL หลายคำสั่งต่อเนื่องกันแบบ Atomic (สำเร็จทั้งหมด หรือยกเลิกทั้งหมด)
- */
 export interface DbTransaction {
   query<T = DbRow>(sql: string, params?: any[]): Promise<T[]>;
   execute(sql: string, params?: any[]): Promise<{ affectedRows: number }>;
 }
 
 /**
- * คลาส AsyncMutex (Asynchronous Mutual Exclusion Lock)
- * ใช้สำหรับจัดคิวการทำงานของ Transaction ในระดับโปรเซส Node.js ให้ทำงานทีละ 1 งานตามลำดับก่อน-หลัง
- * ประโยชน์: ป้องกันกรณีเจ้าหน้าที่ 2 เครื่องกดปุ่ม "บันทึก" ในเสี้ยววินาทีเดียวกันแล้วได้เลขทะเบียนซ้ำกัน
+ * โครงสร้างรายงานผลการตรวจสอบความเข้ากันได้ของฐานข้อมูล (Read-Only Schema Compatibility Report)
  */
+export interface DatabaseCompatibilityReport {
+  compatible: boolean;
+  engine: 'mysql' | 'sqlite';
+  databaseName: string;
+  checkedAt: string;
+  missingTables: string[];
+  missingColumns: Array<{ table: string; column: string }>;
+  engineWarnings: string[];
+  charsetWarnings: string[];
+  summaryCounts?: {
+    usersCount: number;
+    procurementsCount: number;
+    sequencesCount: number;
+  };
+}
+
+/**
+ * บัญชีรายชื่อตารางและคอลัมน์ที่จำเป็นต้องมีในฐานข้อมูล
+ */
+export const REQUIRED_SCHEMA_DEFINITION: Record<string, string[]> = {
+  work_groups: ['id', 'name', 'prefix', 'is_active', 'created_at', 'updated_at'],
+  departments: [
+    'id',
+    'name',
+    'prefix',
+    'request_prefix',
+    'work_group_id',
+    'is_active',
+    'created_at',
+    'updated_at',
+  ],
+  procurement_categories: [
+    'id',
+    'name',
+    'department_id',
+    'is_active',
+    'created_at',
+    'updated_at',
+  ],
+  users: [
+    'id',
+    'username',
+    'password',
+    'name',
+    'email',
+    'role',
+    'department_id',
+    'status',
+    'provider_id',
+    'position',
+    'license_no',
+    'approved_by',
+    'approved_at',
+    'created_at',
+    'updated_at',
+  ],
+  procurements: [
+    'id',
+    'request_id',
+    'request_date',
+    'fiscal_year',
+    'category',
+    'item_count',
+    'amount',
+    'company',
+    'remarks',
+    'official_number',
+    'type',
+    'department_id',
+    'created_by',
+    'created_at',
+    'updated_at',
+    'is_deleted',
+    'deleted_at',
+    'deleted_by',
+    'delete_reason',
+    'is_locked',
+    'locked_at',
+    'locked_by',
+    'lock_reason',
+  ],
+  considerations: [
+    'id',
+    'procurement_id',
+    'request_id',
+    'consideration_number',
+    'consideration_date',
+    'created_by',
+    'created_at',
+    'updated_at',
+  ],
+  receivings: [
+    'id',
+    'procurement_id',
+    'request_id',
+    'delivery_note_no',
+    'receive_date',
+    'created_by',
+    'created_at',
+    'updated_at',
+  ],
+  audit_logs: [
+    'id',
+    'timestamp',
+    'user_id',
+    'user_name',
+    'action',
+    'record_id',
+    'request_id',
+    'details',
+    'changes',
+  ],
+  document_sequences: [
+    'scope_type',
+    'fiscal_year',
+    'scope_key',
+    'current_seq',
+    'updated_at',
+  ],
+  sessions: [
+    'token_hash',
+    'user_id',
+    'expires_at',
+    'created_at',
+    'revoked_at',
+    'ip_address',
+    'user_agent',
+  ],
+  app_settings: ['setting_key', 'setting_value', 'updated_at', 'updated_by'],
+  backup_history: [
+    'id',
+    'filename',
+    'created_at',
+    'created_by',
+    'checksum_sha256',
+    'size_bytes',
+    'record_counts',
+    'notes',
+  ],
+};
+
 class AsyncMutex {
   private queue: Promise<void> = Promise.resolve();
 
@@ -76,27 +213,22 @@ class AsyncMutex {
   }
 }
 
-// ตัวแปรล็อกคิวธุรกรรมกลางของระบบ
 const txMutex = new AsyncMutex();
 
-// ตัวแปรเก็บสถานะการเชื่อมต่อฐานข้อมูล
 let sqliteDb: Database.Database | null = null;
 let mysqlPool: mysql.Pool | null = null;
 let activeEngine: 'mysql' | 'sqlite' = 'sqlite';
 let dbInitialized = false;
+let lastCompatibilityReport: DatabaseCompatibilityReport | null = null;
 
-/**
- * คืนค่าชนิดของฐานข้อมูลที่กำลังทำงานอยู่ในปัจจุบัน ('mysql' หรือ 'sqlite')
- */
 export function getActiveDbEngine(): 'mysql' | 'sqlite' {
   return activeEngine;
 }
 
-/**
- * แปลงคำสั่ง SQL บางส่วนให้เข้ากันได้ระหว่างไวยากรณ์ MySQL และ SQLite
- * เช่น SQLite ไม่ใช้คำสั่ง `FOR UPDATE` ท้าย SELECT (เพราะล็อกด้วย `BEGIN IMMEDIATE` แล้ว)
- * และแปลง `INSERT IGNORE INTO` เป็น `INSERT OR IGNORE INTO`
- */
+export function getLastCompatibilityReport(): DatabaseCompatibilityReport | null {
+  return lastCompatibilityReport;
+}
+
 function normalizeSqlForSqlite(sql: string): string {
   return sql
     .replace(/\bFOR UPDATE\b/gi, '')
@@ -104,17 +236,225 @@ function normalizeSqlForSqlite(sql: string): string {
 }
 
 /**
- * ฟังก์ชันเริ่มต้นการเชื่อมต่อฐานข้อมูล (Database Initialization)
- * - หากตั้งค่า `PROCUREMENT_DB_ENGINE=mysql` ระบบจะเชื่อมต่อเข้ากับ MySQL Server
- * - หากไม่ได้ตั้งค่า หรือใช้งานแบบ Standalone ระบบจะใช้ฐานข้อมูล SQLite ที่โฟลเดอร์ `/data`
+ * ตรวจสอบความถูกต้องของ Environment Variables ด้านฐานข้อมูลก่อนเชื่อมต่อในโหมด Production
+ * หากพบการตั้งค่าที่ไม่ปลอดภัย ระบบจะหยุดทำงานทันที (Fail-Closed)
+ */
+export function validateProductionDatabaseEnv(env: NodeJS.ProcessEnv = process.env): void {
+  const isProd = env.NODE_ENV === 'production';
+  if (!isProd) return;
+
+  if (env.USE_MOCK_DATA === 'true') {
+    throw new Error(
+      '[FAIL-CLOSED] USE_MOCK_DATA=true is strictly forbidden in production.'
+    );
+  }
+
+  if (env.ALLOW_SQLITE_FALLBACK === 'true') {
+    throw new Error(
+      '[FAIL-CLOSED] ALLOW_SQLITE_FALLBACK=true is strictly forbidden in production. Production must connect exclusively to MySQL/MariaDB.'
+    );
+  }
+
+  const requestedEngine = (env.PROCUREMENT_DB_ENGINE || '').toLowerCase();
+  if (requestedEngine !== 'mysql') {
+    throw new Error(
+      `[FAIL-CLOSED] Invalid PROCUREMENT_DB_ENGINE="${env.PROCUREMENT_DB_ENGINE || ''}" in production. Production requires PROCUREMENT_DB_ENGINE=mysql.`
+    );
+  }
+
+  if (!env.PROCUREMENT_DB_HOST || !env.PROCUREMENT_DB_NAME || !env.PROCUREMENT_DB_USER) {
+    throw new Error(
+      '[FAIL-CLOSED] Missing required production database configuration (PROCUREMENT_DB_HOST, PROCUREMENT_DB_NAME, PROCUREMENT_DB_USER).'
+    );
+  }
+
+  if (env.AUTO_MIGRATE === 'true') {
+    throw new Error(
+      '[FAIL-CLOSED] AUTO_MIGRATE=true is forbidden during production startup. Run migrations explicitly via scripts/db-migrate.ts with --approve-migrations.'
+    );
+  }
+
+  if (env.AUTO_BACKFILL === 'true') {
+    throw new Error(
+      '[FAIL-CLOSED] AUTO_BACKFILL=true is forbidden during production startup.'
+    );
+  }
+
+  if (env.SKIP_INITIAL_SEED === 'false') {
+    throw new Error(
+      '[FAIL-CLOSED] SKIP_INITIAL_SEED=false is forbidden in production. Production must never auto-seed sample data.'
+    );
+  }
+}
+
+/**
+ * ตรวจสอบโครงสร้างตารางและคอลัมน์ในฐานข้อมูลแบบ Read-Only 100%
+ * ไม่มีการแก้ไขโครงสร้างตารางหรือข้อมูลใดๆ ทั้งสิ้น
+ */
+export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibilityReport> {
+  const missingTables: string[] = [];
+  const missingColumns: Array<{ table: string; column: string }> = [];
+  const engineWarnings: string[] = [];
+  const charsetWarnings: string[] = [];
+  const dbName =
+    activeEngine === 'mysql'
+      ? process.env.PROCUREMENT_DB_NAME || 'unknown_mysql_db'
+      : 'sqlite_local_db';
+
+  if (activeEngine === 'mysql' && mysqlPool) {
+    const [tableRows] = await mysqlPool.query<mysql.RowDataPacket[]>(
+      `SELECT TABLE_NAME, ENGINE, TABLE_COLLATION
+       FROM INFORMATION_SCHEMA.TABLES
+       WHERE TABLE_SCHEMA = DATABASE()`
+    );
+
+    const existingTables = new Map<
+      string,
+      { engine: string; collation: string }
+    >();
+    for (const row of tableRows) {
+      existingTables.set(String(row.TABLE_NAME).toLowerCase(), {
+        engine: String(row.ENGINE || ''),
+        collation: String(row.TABLE_COLLATION || ''),
+      });
+    }
+
+    const [colRows] = await mysqlPool.query<mysql.RowDataPacket[]>(
+      `SELECT TABLE_NAME, COLUMN_NAME
+       FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE()`
+    );
+
+    const colsByTable = new Map<string, Set<string>>();
+    for (const row of colRows) {
+      const tName = String(row.TABLE_NAME).toLowerCase();
+      const cName = String(row.COLUMN_NAME).toLowerCase();
+      if (!colsByTable.has(tName)) {
+        colsByTable.set(tName, new Set());
+      }
+      colsByTable.get(tName)!.add(cName);
+    }
+
+    for (const [reqTable, reqCols] of Object.entries(REQUIRED_SCHEMA_DEFINITION)) {
+      const tableMeta = existingTables.get(reqTable.toLowerCase());
+      if (!tableMeta) {
+        missingTables.push(reqTable);
+        continue;
+      }
+      if (tableMeta.engine && tableMeta.engine.toUpperCase() !== 'INNODB') {
+        engineWarnings.push(
+          `Table "${reqTable}" uses storage engine "${tableMeta.engine}" instead of transactional InnoDB.`
+        );
+      }
+      if (
+        tableMeta.collation &&
+        !tableMeta.collation.toLowerCase().startsWith('utf8mb4')
+      ) {
+        charsetWarnings.push(
+          `Table "${reqTable}" uses collation "${tableMeta.collation}" instead of utf8mb4.`
+        );
+      }
+
+      const actualCols = colsByTable.get(reqTable.toLowerCase()) || new Set();
+      for (const reqCol of reqCols) {
+        if (!actualCols.has(reqCol.toLowerCase())) {
+          missingColumns.push({ table: reqTable, column: reqCol });
+        }
+      }
+    }
+  } else if (sqliteDb) {
+    const tableRows = sqliteDb
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+      .all() as Array<{ name: string }>;
+    const existingTables = new Set(tableRows.map((r) => r.name.toLowerCase()));
+
+    for (const [reqTable, reqCols] of Object.entries(REQUIRED_SCHEMA_DEFINITION)) {
+      if (!existingTables.has(reqTable.toLowerCase())) {
+        missingTables.push(reqTable);
+        continue;
+      }
+      const colInfo = sqliteDb
+        .prepare(`PRAGMA table_info(${reqTable})`)
+        .all() as Array<{ name: string }>;
+      const actualCols = new Set(colInfo.map((c) => c.name.toLowerCase()));
+      for (const reqCol of reqCols) {
+        if (!actualCols.has(reqCol.toLowerCase())) {
+          missingColumns.push({ table: reqTable, column: reqCol });
+        }
+      }
+    }
+  }
+
+  let summaryCounts: DatabaseCompatibilityReport['summaryCounts'] | undefined;
+  const compatible = missingTables.length === 0 && missingColumns.length === 0;
+
+  if (compatible) {
+    try {
+      const [uRows, pRows, sRows] = await Promise.all([
+        rawQuery<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM users`),
+        rawQuery<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM procurements`),
+        rawQuery<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM document_sequences`),
+      ]);
+      summaryCounts = {
+        usersCount: Number(uRows[0]?.cnt ?? 0),
+        procurementsCount: Number(pRows[0]?.cnt ?? 0),
+        sequencesCount: Number(sRows[0]?.cnt ?? 0),
+      };
+    } catch {
+      // ignore count error during audit
+    }
+  }
+
+  const report: DatabaseCompatibilityReport = {
+    compatible,
+    engine: activeEngine,
+    databaseName: dbName,
+    checkedAt: new Date().toISOString(),
+    missingTables,
+    missingColumns,
+    engineWarnings,
+    charsetWarnings,
+    summaryCounts,
+  };
+
+  lastCompatibilityReport = report;
+  return report;
+}
+
+async function rawQuery<T = DbRow>(sql: string, params: any[] = []): Promise<T[]> {
+  if (activeEngine === 'mysql' && mysqlPool) {
+    const [rows] = await mysqlPool.query(sql, params);
+    return rows as T[];
+  }
+  if (!sqliteDb) throw new Error('Database not initialized');
+  const stmt = sqliteDb.prepare(normalizeSqlForSqlite(sql));
+  return stmt.all(...params) as T[];
+}
+
+/**
+ * ฟังก์ชันเริ่มต้นการเชื่อมต่อฐานข้อมูล (Database Startup)
+ * - ในโหมด Production: เชื่อมต่อ MySQL ที่มีอยู่แล้ว และตรวจ Schema แบบ Read-Only เท่านั้น (Fail-Closed)
+ * - ในโหมด Development / Test: รองรับ SQLite หรือ MySQL และรัน Migration/Seed เฉพาะเมื่อไม่ได้ถูกปิดไว้
  */
 export async function initDatabase(customSqlitePath?: string): Promise<void> {
   if (dbInitialized && !customSqlitePath) return;
 
-  const requestedEngine = (process.env.PROCUREMENT_DB_ENGINE || '').toLowerCase();
   const isProd = process.env.NODE_ENV === 'production';
 
-  // กรณีที่ 1: เชื่อมต่อฐานข้อมูล MySQL / MariaDB
+  // 1. บังคับตรวจสอบกฎความปลอดภัย Production Fail-Closed
+  if (isProd) {
+    validateProductionDatabaseEnv(process.env);
+  }
+
+  const requestedEngine = (process.env.PROCUREMENT_DB_ENGINE || '').toLowerCase();
+  const autoMigrateAllowed =
+    !isProd && process.env.AUTO_MIGRATE !== 'false';
+  const seedAllowed =
+    !isProd && process.env.SKIP_INITIAL_SEED !== 'true';
+  const backfillAllowed =
+    !isProd && process.env.AUTO_BACKFILL !== 'false';
+
+  // 2. กรณีเชื่อมต่อฐานข้อมูล MySQL / MariaDB
   if (!customSqlitePath && requestedEngine === 'mysql' && process.env.PROCUREMENT_DB_HOST) {
     try {
       const pool = mysql.createPool({
@@ -124,7 +464,7 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
         password: process.env.PROCUREMENT_DB_PASSWORD || '',
         database: process.env.PROCUREMENT_DB_NAME || 'procurement_standalone_test',
         waitForConnections: true,
-        connectionLimit: 10,
+        connectionLimit: Number(process.env.PROCUREMENT_DB_CONNECTION_LIMIT || 10),
         charset: 'utf8mb4',
         decimalNumbers: false,
       });
@@ -133,23 +473,66 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
       mysqlPool = pool;
       activeEngine = 'mysql';
       dbInitialized = true;
-      await runSafeMigrations();
-      await seedInitialTestEnvironmentIfEmpty();
-      await backfillOtherOfficialNumbersIfNeeded();
+
+      if (autoMigrateAllowed) {
+        await runSafeMigrations();
+      }
+
+      const compat = await validateDatabaseCompatibility();
+      if (!compat.compatible) {
+        logger.error('Database schema compatibility check failed', compat);
+        throw new Error(
+          `[FAIL-CLOSED] Database schema is incompatible. Missing tables: [${compat.missingTables.join(
+            ', '
+          )}], Missing columns: [${compat.missingColumns
+            .map((c) => `${c.table}.${c.column}`)
+            .join(', ')}]`
+        );
+      }
+
+      if (seedAllowed) {
+        await seedInitialTestEnvironmentIfEmpty();
+      }
+      if (backfillAllowed) {
+        await backfillOtherOfficialNumbersIfNeeded();
+      }
+
+      logger.info('Connected to MySQL database and verified schema compatibility', {
+        engine: 'mysql',
+        host: process.env.PROCUREMENT_DB_HOST,
+        database: process.env.PROCUREMENT_DB_NAME,
+      });
       return;
     } catch (err: any) {
-      if (isProd && process.env.ALLOW_SQLITE_FALLBACK !== 'true') {
+      dbInitialized = false;
+      if (mysqlPool) {
+        try {
+          await mysqlPool.end();
+        } catch {
+          // ignore
+        }
+        mysqlPool = null;
+      }
+      if (isProd || process.env.ALLOW_SQLITE_FALLBACK === 'false') {
         throw new Error(
-          `[FAIL-CLOSED] MySQL connection failed in production (${err?.message || 'unknown error'}). Refusing to use mock data.`
+          `[FAIL-CLOSED] MySQL connection or schema validation failed (${
+            err?.message || 'unknown error'
+          }). Refusing to start or fallback to SQLite.`
         );
       }
       console.warn(
-        `[Database] MySQL at ${process.env.PROCUREMENT_DB_HOST} not reachable in sandbox; using persistent transactional SQLite database.`
+        `[Database] MySQL at ${process.env.PROCUREMENT_DB_HOST} not reachable in local sandbox; using transactional SQLite database for development/testing.`
       );
     }
   }
 
-  // กรณีที่ 2: ใช้ฐานข้อมูล SQLite 3 (เปิดโหมด WAL เพื่อความเร็วและความปลอดภัยของข้อมูล)
+  if (isProd) {
+    throw new Error(
+      '[FAIL-CLOSED] Production strictly requires a valid MySQL database connection. SQLite is forbidden in production.'
+    );
+  }
+
+  // 3. กรณี Development / Automated Testing ด้วย SQLite 3
   const dbFilePath =
     customSqlitePath ||
     process.env.PROCUREMENT_SQLITE_PATH ||
@@ -163,54 +546,75 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
   }
 
   sqliteDb = new Database(dbFilePath);
-  sqliteDb.pragma('journal_mode = WAL'); // เปิด Write-Ahead Logging ให้พร้อมอ่าน-เขียนความเร็วสูง
-  sqliteDb.pragma('foreign_keys = ON'); // บังคับตรวจสอบความสัมพันธ์ของ Foreign Key
-  sqliteDb.pragma('busy_timeout = 5000'); // รอสูงสุด 5 วินาทีหากฐานข้อมูลกำลังเขียนอยู่
+  sqliteDb.pragma('journal_mode = WAL');
+  sqliteDb.pragma('foreign_keys = ON');
+  sqliteDb.pragma('busy_timeout = 5000');
   activeEngine = 'sqlite';
   dbInitialized = true;
 
-  await runSafeMigrations();
-  await seedInitialTestEnvironmentIfEmpty();
-  await backfillOtherOfficialNumbersIfNeeded();
+  if (autoMigrateAllowed) {
+    await runSafeMigrations();
+  }
+
+  const compat = await validateDatabaseCompatibility();
+  if (!compat.compatible) {
+    dbInitialized = false;
+    throw new Error(
+      `[FAIL-CLOSED] Database schema is incompatible. Missing tables: [${compat.missingTables.join(
+        ', '
+      )}]`
+    );
+  }
+
+  if (seedAllowed) {
+    await seedInitialTestEnvironmentIfEmpty();
+  }
+  if (backfillAllowed) {
+    await backfillOtherOfficialNumbersIfNeeded();
+  }
 }
 
 /**
- * ฟังก์ชันรีเซ็ตฐานข้อมูลสำหรับการรันชุดทดสอบอัตโนมัติ (Automated Testing ใน `/tests`)
+ * ปิดการเชื่อมต่อฐานข้อมูลอย่างปลอดภัยเมื่อหยุดบริการ (Graceful Shutdown)
  */
-export async function resetTestDatabase(sqlitePath = ':memory:'): Promise<void> {
+export async function closeDatabase(): Promise<void> {
+  if (mysqlPool) {
+    try {
+      await mysqlPool.end();
+    } catch {
+      // ignore
+    }
+    mysqlPool = null;
+  }
   if (sqliteDb) {
     try {
       sqliteDb.close();
-    } catch (_) {
-      // ข้ามกรณีปิดซ้ำ
+    } catch {
+      // ignore
     }
     sqliteDb = null;
   }
   dbInitialized = false;
-  await initDatabase(sqlitePath);
 }
 
 /**
- * ฟังก์ชันดึงข้อมูลจากฐานข้อมูล (SELECT Query)
- * ใช้ Parameterized Query (`?`) เสมอเพื่อป้องกัน SQL Injection 100%
+ * รีเซ็ตฐานข้อมูลสำหรับการทดสอบอัตโนมัติ (ห้ามรันในโหมด Production เด็ดขาด)
  */
+export async function resetTestDatabase(sqlitePath = ':memory:'): Promise<void> {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('[FAIL-CLOSED] resetTestDatabase is forbidden in production.');
+  }
+  await closeDatabase();
+  await initDatabase(sqlitePath);
+}
+
 export async function dbQuery<T = DbRow>(sql: string, params: any[] = []): Promise<T[]> {
   if (!dbInitialized) {
     await initDatabase();
   }
-  if (activeEngine === 'mysql' && mysqlPool) {
-    const [rows] = await mysqlPool.query(sql, params);
-    return rows as T[];
-  }
-  if (!sqliteDb) throw new Error('Database not initialized');
-  const stmt = sqliteDb.prepare(normalizeSqlForSqlite(sql));
-  return stmt.all(...params) as T[];
+  return rawQuery<T>(sql, params);
 }
 
-/**
- * ฟังก์ชันสั่งเปลี่ยนแปลงข้อมูลในฐานข้อมูล (INSERT / UPDATE / DELETE)
- * คืนค่าจำนวนแถวที่ได้รับผลกระทบ (`affectedRows`)
- */
 export async function dbExecute(
   sql: string,
   params: any[] = []
@@ -229,9 +633,25 @@ export async function dbExecute(
 }
 
 /**
- * ฟังก์ชันรันชุดคำสั่ง SQL ภายใต้ Transaction เดียวกันแบบ Atomic
- * - ล็อกคิวด้วย `txMutex.runExclusive`
- * - หากเกิด Error ใดๆ ขึ้นกลางคัน ระบบจะสั่ง `ROLLBACK` ย้อนกลับข้อมูลทั้งหมดทันที
+ * ตรวจสอบว่า Error จากฐานข้อมูลเป็น Deadlock หรือ Lock Wait Timeout ชั่วคราวที่สามารถ Retry ได้หรือไม่
+ */
+function isTransientLockError(err: any): boolean {
+  const code = String(err?.code || '');
+  const errno = Number(err?.errno || 0);
+  return (
+    code === 'ER_LOCK_DEADLOCK' ||
+    code === 'ER_LOCK_WAIT_TIMEOUT' ||
+    code === 'SQLITE_BUSY' ||
+    errno === 1213 ||
+    errno === 1205
+  );
+}
+
+/**
+ * รันชุดคำสั่ง SQL ภายใต้ Transaction เดียวกันแบบ Atomic
+ * - บน MySQL: ใช้ Database-Level Row Locking (`SELECT ... FOR UPDATE` + `INSERT IGNORE`)
+ *   พร้อมระบบ Automatic Retry เมื่อเกิด Deadlock (สูงสุด 5 ครั้ง)
+ * - บน SQLite: ใช้ `BEGIN IMMEDIATE TRANSACTION` ร่วมกับ `txMutex`
  */
 export async function withTransaction<T>(
   fn: (tx: DbTransaction) => Promise<T>
@@ -240,8 +660,9 @@ export async function withTransaction<T>(
     await initDatabase();
   }
 
-  return txMutex.runExclusive(async () => {
-    if (activeEngine === 'mysql' && mysqlPool) {
+  if (activeEngine === 'mysql' && mysqlPool) {
+    const maxAttempts = 5;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const conn = await mysqlPool.getConnection();
       try {
         await conn.beginTransaction();
@@ -258,14 +679,25 @@ export async function withTransaction<T>(
         const result = await fn(tx);
         await conn.commit();
         return result;
-      } catch (err) {
-        await conn.rollback();
+      } catch (err: any) {
+        try {
+          await conn.rollback();
+        } catch {
+          // ignore rollback error
+        }
+        if (attempt < maxAttempts && isTransientLockError(err)) {
+          const backoffMs = 20 * attempt + Math.floor(Math.random() * 25);
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
         throw err;
       } finally {
         conn.release();
       }
     }
+  }
 
+  return txMutex.runExclusive(async () => {
     if (!sqliteDb) throw new Error('SQLite database not initialized');
     sqliteDb.exec('BEGIN IMMEDIATE TRANSACTION');
     try {
@@ -293,12 +725,11 @@ export async function withTransaction<T>(
 }
 
 /**
- * ฟังก์ชันสร้างและตรวจสอบโครงสร้างตารางฐานข้อมูลทั้ง 12 ตาราง (Safe Schema Migrations)
- * ใช้ `CREATE TABLE IF NOT EXISTS` เพื่อไม่ให้กระทบข้อมูลเดิมที่มีอยู่แล้วเมื่ออัพเดทระบบ
+ * สร้างโครงสร้างตารางฐานข้อมูลทั้ง 12 ตารางอย่างปลอดภัย (Safe Non-Destructive Schema Migration)
+ * หมายเหตุ: ในโหมด Production ฟังก์ชันนี้จะไม่ถูกรันอัตโนมัติตอน Startup แต่จะรันผ่าน `scripts/db-migrate.ts --approve-migrations`
  */
-async function runSafeMigrations(): Promise<void> {
+export async function runSafeMigrations(): Promise<void> {
   const statements = [
-    // 1. ตารางกลุ่มงานของโรงพยาบาล (เช่น กลุ่มงานบริหารทั่วไป -> ตัวย่อ บท / พด.)
     `CREATE TABLE IF NOT EXISTS work_groups (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       name VARCHAR(255) NOT NULL,
@@ -307,7 +738,6 @@ async function runSafeMigrations(): Promise<void> {
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
     )`,
-    // 2. ตารางฝ่าย/งาน (สังกัดภายใต้กลุ่มงาน และเก็บคำนำหน้าหนังสือ request_prefix)
     `CREATE TABLE IF NOT EXISTS departments (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       name VARCHAR(255) NOT NULL,
@@ -318,7 +748,6 @@ async function runSafeMigrations(): Promise<void> {
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
     )`,
-    // 3. ตารางหมวดพัสดุ (เช่น วัสดุ, ครุภัณฑ์, ที่ดินและสิ่งก่อสร้าง, จ้างเหมาบริการ)
     `CREATE TABLE IF NOT EXISTS procurement_categories (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       name VARCHAR(255) NOT NULL,
@@ -327,7 +756,6 @@ async function runSafeMigrations(): Promise<void> {
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
     )`,
-    // 4. ตารางผู้ใช้งานระบบและสถานะการอนุมัติสิทธิ์ (RBAC: ADMIN, USER, EXECUTIVE)
     `CREATE TABLE IF NOT EXISTS users (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       username VARCHAR(100) NOT NULL UNIQUE,
@@ -345,8 +773,6 @@ async function runSafeMigrations(): Promise<void> {
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
     )`,
-    // 5. ตารางหลัก: ทะเบียนคุมพัสดุ (PO / HO / OTHER)
-    // สังเกตว่าคอลัมน์ amount เป็น DECIMAL(15, 2) NULL เพื่อแยกแยะ NULL ("ไม่ระบุจำนวนเงิน") ออกจาก 0.00 บาท
     `CREATE TABLE IF NOT EXISTS procurements (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       request_id VARCHAR(100) NOT NULL,
@@ -372,7 +798,6 @@ async function runSafeMigrations(): Promise<void> {
       locked_by VARCHAR(100) NULL,
       lock_reason TEXT NULL
     )`,
-    // 6. ตารางข้อมูลขั้นตอนที่ 2: รายงานขอซื้อ/ขอจ้าง (ผลพิจารณา)
     `CREATE TABLE IF NOT EXISTS considerations (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       procurement_id VARCHAR(50) NOT NULL UNIQUE,
@@ -383,7 +808,6 @@ async function runSafeMigrations(): Promise<void> {
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
     )`,
-    // 7. ตารางข้อมูลขั้นตอนที่ 3: การตรวจรับพัสดุ / ใบส่งของ
     `CREATE TABLE IF NOT EXISTS receivings (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       procurement_id VARCHAR(50) NOT NULL UNIQUE,
@@ -394,7 +818,6 @@ async function runSafeMigrations(): Promise<void> {
       created_at BIGINT NOT NULL,
       updated_at BIGINT NOT NULL
     )`,
-    // 8. ตารางบันทึกประวัติการใช้งานและการแก้ไขข้อมูลรายฟิลด์ (Audit Trail)
     `CREATE TABLE IF NOT EXISTS audit_logs (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       timestamp BIGINT NOT NULL,
@@ -406,7 +829,6 @@ async function runSafeMigrations(): Promise<void> {
       details TEXT NOT NULL,
       changes TEXT NULL
     )`,
-    // 9. ตารางเก็บตัวนับลำดับเลขทะเบียนปัจจุบัน (ป้องกันการนำเลขที่ถูกลบกลับมาใช้ซ้ำ)
     `CREATE TABLE IF NOT EXISTS document_sequences (
       scope_type VARCHAR(50) NOT NULL,
       fiscal_year INTEGER NOT NULL,
@@ -415,7 +837,6 @@ async function runSafeMigrations(): Promise<void> {
       updated_at BIGINT NOT NULL,
       PRIMARY KEY (scope_type, fiscal_year, scope_key)
     )`,
-    // 10. ตารางเก็บเซสชันผู้ใช้งานฝั่งเซิร์ฟเวอร์ (เก็บเฉพาะค่า Hash ของ Token เพื่อความปลอดภัย)
     `CREATE TABLE IF NOT EXISTS sessions (
       token_hash VARCHAR(128) NOT NULL PRIMARY KEY,
       user_id VARCHAR(50) NOT NULL,
@@ -425,14 +846,12 @@ async function runSafeMigrations(): Promise<void> {
       ip_address VARCHAR(64) NULL,
       user_agent VARCHAR(255) NULL
     )`,
-    // 11. ตารางเก็บการตั้งค่าระบบและวงเงินงบประมาณประจำปี
     `CREATE TABLE IF NOT EXISTS app_settings (
       setting_key VARCHAR(100) NOT NULL PRIMARY KEY,
       setting_value TEXT NOT NULL,
       updated_at BIGINT NOT NULL,
       updated_by VARCHAR(50) NULL
     )`,
-    // 12. ตารางเก็บประวัติการสำรองข้อมูลพร้อมรหัสตรวจสอบ SHA-256 Checksum
     `CREATE TABLE IF NOT EXISTS backup_history (
       id VARCHAR(50) NOT NULL PRIMARY KEY,
       filename VARCHAR(255) NOT NULL,
@@ -443,7 +862,6 @@ async function runSafeMigrations(): Promise<void> {
       record_counts TEXT NOT NULL,
       notes TEXT NULL
     )`,
-    // ตารางควบคุมเวอร์ชันของ Schema Migration
     `CREATE TABLE IF NOT EXISTS schema_migrations (
       version VARCHAR(100) NOT NULL PRIMARY KEY,
       applied_at BIGINT NOT NULL,
@@ -482,7 +900,10 @@ async function runSafeMigrations(): Promise<void> {
  *   2. เลขที่รายงานขอซื้อ/ขอจ้าง (`consideration_number`)
  *   3. เลขที่ผลพิจารณา/ตรวจรับพัสดุ (`delivery_note_no`)
  *
- * ตัวอย่างผลลัพธ์: "สพ ๐๐๓๓.๐๖/๑๔/๑๕"
+ * ความปลอดภัยระดับ Database Concurrency บน MySQL:
+ *   - สร้างแถวเริ่มต้นด้วย `INSERT IGNORE INTO document_sequences` ก่อนเสมอ
+ *   - ล็อกแถวด้วย `SELECT current_seq ... FOR UPDATE`
+ *   - คำนวณ `nextSeq = Math.max(maxNum, storedSeq) + 1` (ไม่ลดค่า current_seq และไม่นำเลขที่ลบแล้วกลับมาใช้ซ้ำ)
  */
 export async function generateMasterSequenceTx(
   tx: DbTransaction,
@@ -492,7 +913,6 @@ export async function generateMasterSequenceTx(
     requestDate?: string | null;
   }
 ): Promise<string> {
-  // 1. ค้นหาคำนำหน้าเลขหนังสือ (request_prefix) ของฝ่าย/งาน
   let prefix = options.explicitPrefix?.trim() || '';
   if (!prefix) {
     let deptRows: DbRow[] = [];
@@ -514,10 +934,26 @@ export async function generateMasterSequenceTx(
   const targetDate = options.requestDate || new Date().toISOString().split('T')[0];
   const fy = getFiscalYear(targetDate);
   const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
+  const now = Date.now();
+
+  // 1. สร้างแถวเริ่มต้นใน document_sequences แบบ Atomic (หากยังไม่มีแถวสำหรับปีงบประมาณและคำนำหน้านี้)
+  // เพื่อให้คำสั่ง SELECT ... FOR UPDATE ด้านล่างสามารถล็อกแถวจริงบน MySQL ได้ทันทีโดยไม่เกิด Gap Lock Deadlock
+  await tx.execute(
+    `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
+     VALUES ('MASTER_SEQ', ?, ?, 0, ?)`,
+    [fy, formattedPrefix, now]
+  );
+
+  // 2. ล็อกแถวลำดับเลขในระดับฐานข้อมูล (Row-Level Exclusive Lock)
+  const seqRows = await tx.query<{ current_seq: number }>(
+    `SELECT current_seq FROM document_sequences
+     WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
+    [fy, formattedPrefix]
+  );
 
   const pattern = `${prefix}%`;
 
-  // 2. ตรวจสอบค่าลำดับสูงสุดที่มีอยู่ในทั้ง 3 ตาราง (procurements, considerations, receivings)
+  // 3. ตรวจสอบค่าลำดับสูงสุดที่มีอยู่ในทั้ง 3 ตาราง (procurements, considerations, receivings)
   const rowsP = await tx.query<{ val: string }>(
     `SELECT request_id AS val FROM procurements
      WHERE request_id LIKE ?
@@ -563,42 +999,24 @@ export async function generateMasterSequenceTx(
     if (num > maxNum) maxNum = num;
   }
 
-  // 3. เปรียบเทียบกับค่าที่บันทึกไว้ในตาราง document_sequences (ป้องกันการนำเลขที่ถูกลบกลับมาใช้ซ้ำ)
-  const seqRows = await tx.query<{ current_seq: number }>(
-    `SELECT current_seq FROM document_sequences
-     WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
-    [fy, formattedPrefix]
-  );
-
   const storedSeq = seqRows[0] ? Number(seqRows[0].current_seq) : 0;
   const nextSeq = Math.max(maxNum, storedSeq) + 1;
-  const now = Date.now();
 
-  // 4. บันทึกค่าลำดับล่าสุดลงในตาราง document_sequences
-  if (seqRows.length > 0) {
-    await tx.execute(
-      `UPDATE document_sequences SET current_seq = ?, updated_at = ?
-       WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ?`,
-      [nextSeq, now, fy, formattedPrefix]
-    );
-  } else {
-    await tx.execute(
-      `INSERT INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
-       VALUES ('MASTER_SEQ', ?, ?, ?, ?)`,
-      [fy, formattedPrefix, nextSeq, now]
-    );
-  }
+  // 4. อัปเดตค่าลำดับล่าสุดโดยห้ามลดค่า current_seq เด็ดขาด
+  await tx.execute(
+    `UPDATE document_sequences
+     SET current_seq = ?, updated_at = ?
+     WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? AND current_seq < ?`,
+    [nextSeq, now, fy, formattedPrefix, nextSeq]
+  );
 
-  // 5. แปลงเป็นรูปแบบเลขทะเบียนที่มีตัวเลขไทยต่อท้ายเครื่องหมายทับ
   return formatMasterSequenceNumber(formattedPrefix, nextSeq);
 }
 
 /**
  * ฟังก์ชันออกเลขทะเบียนสั่งซื้อ (PO) / สั่งจ้าง (HO) / เลขอ้างอิง (OTHER) ภายใน Transaction
- * กฎทางธุรกิจของโรงพยาบาลสามชุก:
- * - สำหรับ PO และ HO: จะออกเลขเมื่อจำนวนเงินตั้งแต่ 1.00 บาทขึ้นไปเท่านั้น (NULL หรือ 0 บาท จะยังไม่ออกเลข)
- * - สำหรับ OTHER (ทะเบียนคุมอื่นๆ): ออกเลขอ้างอิงให้ทันทีเสมอ ไม่ว่าจะระบุจำนวนเงินหรือไม่ก็ตาม
- * - แยกชุดตัวนับตาม: กลุ่มงานต้นสังกัด (Work Group) + ประเภททะเบียน (Type) + ปีงบประมาณ พ.ศ.
+ * - สร้างแถวลำดับเริ่มต้นด้วย `INSERT IGNORE INTO document_sequences` ก่อนสั่ง `SELECT ... FOR UPDATE`
+ * - ป้องกันเลขซ้ำในระดับฐานข้อมูล MySQL แม้มีการส่งคำขอพร้อมกัน 100 รายการ
  */
 export async function generateOfficialNumberTx(
   tx: DbTransaction,
@@ -616,7 +1034,6 @@ export async function generateOfficialNumberTx(
   let wgId = 'default_wg';
   let wgPrefix: string | null = null;
 
-  // ค้นหากลุ่มงาน (Work Group) และตัวย่อของกลุ่มงานจากรหัสฝ่าย/งานเจ้าของเรื่อง (departmentId)
   if (options.departmentId) {
     const wgRows = await tx.query<{ wg_id: string; wg_prefix: string }>(
       `SELECT w.id AS wg_id, w.prefix AS wg_prefix
@@ -634,8 +1051,25 @@ export async function generateOfficialNumberTx(
   const resolvedPrefix = resolveWorkGroupPrefix(options.type, wgPrefix);
   const fy = getFiscalYear(options.requestDate);
   const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
+  const scopeType = `OFFICIAL_${options.type}`;
+  const scopeKey = `${wgId}:${resolvedPrefix}`;
+  const now = Date.now();
 
-  // ค้นหาเลขลำดับสูงสุดที่มีอยู่แล้วในกลุ่มงานและปีงบประมาณนั้น
+  // 1. สร้างแถวลำดับเริ่มต้นแบบ Atomic หากยังไม่มีแถวใน document_sequences
+  await tx.execute(
+    `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
+     VALUES (?, ?, ?, 0, ?)`,
+    [scopeType, fy, scopeKey, now]
+  );
+
+  // 2. ล็อกแถวลำดับเลขด้วย SELECT ... FOR UPDATE
+  const seqRows = await tx.query<{ current_seq: number }>(
+    `SELECT current_seq FROM document_sequences
+     WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
+    [scopeType, fy, scopeKey]
+  );
+
+  // 3. ตรวจสอบเลขลำดับสูงสุดที่มีอยู่ในตาราง procurements
   const existingRows = await tx.query<{ official_number: string }>(
     `SELECT p.official_number
      FROM procurements p
@@ -653,40 +1087,22 @@ export async function generateOfficialNumberTx(
     if (num > maxNum) maxNum = num;
   }
 
-  const scopeType = `OFFICIAL_${options.type}`;
-  const scopeKey = `${wgId}:${resolvedPrefix}`;
-
-  const seqRows = await tx.query<{ current_seq: number }>(
-    `SELECT current_seq FROM document_sequences
-     WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
-    [scopeType, fy, scopeKey]
-  );
-
   const storedSeq = seqRows[0] ? Number(seqRows[0].current_seq) : 0;
   const nextSeq = Math.max(maxNum, storedSeq) + 1;
-  const now = Date.now();
 
-  if (seqRows.length > 0) {
-    await tx.execute(
-      `UPDATE document_sequences SET current_seq = ?, updated_at = ?
-       WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
-      [nextSeq, now, scopeType, fy, scopeKey]
-    );
-  } else {
-    await tx.execute(
-      `INSERT INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
-       VALUES (?, ?, ?, ?, ?)`,
-      [scopeType, fy, scopeKey, nextSeq, now]
-    );
-  }
+  // 4. บันทึกค่าลำดับใหม่โดยห้ามลดค่า current_seq
+  await tx.execute(
+    `UPDATE document_sequences
+     SET current_seq = ?, updated_at = ?
+     WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? AND current_seq < ?`,
+    [nextSeq, now, scopeType, fy, scopeKey, nextSeq]
+  );
 
   return formatOfficialNumber(options.type, resolvedPrefix, nextSeq, fy);
 }
 
 /**
  * ฟังก์ชันตรวจสอบการลงวันที่ย้อนหลัง (Backdated Chronology Warning Guard)
- * แจ้งเตือนเจ้าหน้าที่หากกำลังจะออกเลขทะเบียนใหม่ แต่วันที่คำขอ (requestDate) ย้อนหลังกว่า
- * เลขที่สั่งซื้อ/สั่งจ้างล่าสุดของกลุ่มงานเดียวกันในปีงบประมาณนั้น
  */
 export async function checkBackdatedChronologyTx(
   tx: DbTransaction,
@@ -744,11 +1160,16 @@ export async function checkBackdatedChronologyTx(
 }
 
 /**
- * ฟังก์ชันสร้างข้อมูลเริ่มต้นของโรงพยาบาลสามชุก (Initial Master Data & Sample Records)
- * จะทำงานเฉพาะเมื่อฐานข้อมูลยังว่างเปล่าเท่านั้น (ไม่มีการเขียนทับข้อมูลเดิมของโรงพยาบาล)
+ * ฟังก์ชันสร้างข้อมูลเริ่มต้นสำหรับสภาพแวดล้อมทดสอบ (Development / Test Only)
+ * ห้ามทำงานในโหมด Production เด็ดขาด
  */
 async function seedInitialTestEnvironmentIfEmpty(): Promise<void> {
-  if (process.env.SKIP_INITIAL_SEED === 'true') return;
+  if (
+    process.env.NODE_ENV === 'production' ||
+    process.env.SKIP_INITIAL_SEED === 'true'
+  ) {
+    return;
+  }
 
   const existingUsers = await dbQuery<{ cnt: number }>(
     `SELECT COUNT(*) AS cnt FROM users`
@@ -915,7 +1336,6 @@ async function seedInitialTestEnvironmentIfEmpty(): Promise<void> {
     );
   }
 
-  // ตั้งค่าระบบและวงเงินงบประมาณเริ่มต้น
   const defaultSettings = [
     ['allocated_budget_2570', '35000000.00'],
     ['allocated_budget_2569', '32000000.00'],
@@ -933,7 +1353,6 @@ async function seedInitialTestEnvironmentIfEmpty(): Promise<void> {
     );
   }
 
-  // สร้างรายการทะเบียนตัวอย่างผ่านเครื่องยนต์ Transaction จริง
   await withTransaction(async (tx) => {
     const sampleRecords: Array<{
       id: string;
@@ -1001,7 +1420,7 @@ async function seedInitialTestEnvironmentIfEmpty(): Promise<void> {
         requestDate: '2026-11-02',
         category: 'วัสดุสำนักงาน',
         itemCount: 5,
-        amount: null, // ไม่ระบุจำนวนเงิน (ขออนุมัติกรอบขอบเขตงานก่อนสืบราคา)
+        amount: null,
         company: 'อยู่ระหว่างสืบราคาตลาด',
         remarks: 'ขออนุมัติกำหนดขอบเขตงานจัดซื้อแบบพิมพ์ทางการแพทย์ (ยังไม่ระบุวงเงิน)',
         type: RecordType.PURCHASE,
@@ -1013,7 +1432,7 @@ async function seedInitialTestEnvironmentIfEmpty(): Promise<void> {
         requestDate: '2026-11-05',
         category: 'วัสดุการแพทย์',
         itemCount: 3,
-        amount: 0, // จำนวนเงิน 0.00 บาท (รับบริจาค/สนับสนุนจากเขตสุขภาพ)
+        amount: 0,
         company: 'สำนักงานเขตสุขภาพที่ 5 (สนับสนุนเวชภัณฑ์)',
         remarks: 'รับเวชภัณฑ์สนับสนุนตามโครงการควบคุมโรคตามฤดูกาล (จำนวนเงิน 0.00 บาท)',
         type: RecordType.PURCHASE,
@@ -1052,7 +1471,7 @@ async function seedInitialTestEnvironmentIfEmpty(): Promise<void> {
         requestDate: '2026-11-01',
         category: 'ครุภัณฑ์การแพทย์และสิ่งก่อสร้าง',
         itemCount: 2,
-        amount: null, // ทะเบียนคุมอื่นๆ ที่ไม่ระบุจำนวนเงิน
+        amount: null,
         company: 'คณะกรรมการกำหนดราคากลาง รพ.สามชุก',
         remarks: 'ทะเบียนคุมแต่งตั้งคณะกรรมการกำหนดรายละเอียดคุณลักษณะเฉพาะครุภัณฑ์การแพทย์',
         type: RecordType.OTHER,
@@ -1192,11 +1611,14 @@ async function seedInitialTestEnvironmentIfEmpty(): Promise<void> {
   });
 }
 
-/**
- * ฟังก์ชันตรวจสอบและซ่อมแซมเลขที่อ้างอิงสำหรับทะเบียนคุมอื่นๆ (OTHER) อัตโนมัติ
- * เผื่อกรณีมีข้อมูลเก่าที่สร้างในหมวด OTHER แต่ยังไม่มีเลขที่อ้างอิง
- */
 async function backfillOtherOfficialNumbersIfNeeded(): Promise<void> {
+  if (
+    process.env.NODE_ENV === 'production' ||
+    process.env.AUTO_BACKFILL === 'false'
+  ) {
+    return;
+  }
+
   const missingOther = await dbQuery<{
     id: string;
     type: string;

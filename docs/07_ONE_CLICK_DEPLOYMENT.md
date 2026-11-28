@@ -1,0 +1,55 @@
+# 07. คู่มือการอัปเดตระบบแบบคลิกเดียวและย้อนกลับอัตโนมัติ (One-Click Deployment & Auto-Rollback)
+
+## 1. ภาพรวมกระบวนการอัปเดต (8-Step Safe Deployment Pipeline)
+
+ไฟล์ `Deploy_Procurement.bat` และ `deployment/Deploy_Procurement.ps1` ทำหน้าที่อัปเดตระบบบนเครื่อง `10.2.0.23` อย่างปลอดภัยผ่าน 8 ขั้นตอนอัตโนมัติ:
+
+1. **Pre-Flight Checks**:
+   - ตรวจสอบสิทธิ์ Administrator, เวอร์ชัน Node.js/NPM
+   - ตรวจสอบว่า Git Working Tree สะอาด (ไม่มีไฟล์แก้ไขค้างไว้)
+   - ตรวจสอบไฟล์ `D:\WebApps\Procurement\Config\.env.production` และใบรับรอง HTTPS (`check-certificate.ps1`)
+2. **Pre-Deploy Snapshot Backup**:
+   - สำรองโฟลเดอร์ `dist`, `backend`, `src`, `package.json`, `package-lock.json` และ `.env.production` ไปยัง `D:\Backups\Procurement\Application\pre_deploy_YYYYMMDD_HHMMSS\`
+   - บันทึกหมายเลข Git Commit ปัจจุบันไว้ใน `previous_commit.txt`
+3. **Fetch & Fast-Forward Pull**:
+   - ดึงโค้ดล่าสุดจาก GitHub (`git fetch origin main` และ `git merge --ff-only origin/main`) โดยไม่ใช้คำสั่งทำลายข้อมูล (`git reset --hard` หรือ `git clean -fd`)
+4. **Install Dependencies**:
+   - รัน `npm ci` เพื่อติดตั้งแพ็กเกจให้ตรงตาม `package-lock.json`
+5. **Read-Only Database Compatibility Audit**:
+   - รัน `npm run db:audit` เพื่อตรวจสอบว่าฐานข้อมูล MySQL (`10.1.0.201:3306`) มีตารางและคอลัมน์ครบถ้วนก่อนเริ่ม Build
+6. **Build & Type-Check**:
+   - รัน `npm run lint` และ `npm run build` และตรวจสอบว่ามีไฟล์ `dist/index.html`
+7. **Controlled Service Restart**:
+   - รีสตาร์ทเฉพาะ Windows Service `ProcurementStandalone` (ไม่กระทบ Service อื่นบนเซิร์ฟเวอร์)
+8. **Post-Deploy Health Verification**:
+   - ตรวจสอบ `/api/Procurement/health/live`, `/api/Procurement/health/ready`, `/api/Procurement/health/version` และหน้าเว็บ `https://10.2.0.23:4102/Procurement/`
+
+---
+
+## 2. วิธีใช้งาน One-Click Deployment
+
+คลิกขวาที่ไฟล์ `D:\WebApps\Procurement\App\Deploy_Procurement.bat` แล้วเลือก **Run as administrator** หรือรันผ่าน PowerShell:
+
+```powershell
+cd D:\WebApps\Procurement\App
+.\Deploy_Procurement.bat
+```
+
+ตัวเลือกเพิ่มเติมเมื่อรันผ่าน `Deploy_Procurement.ps1`:
+- อัปเดตจาก Branch ที่ระบุ:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\deployment\Deploy_Procurement.ps1 -Branch "main"
+  ```
+- สร้างและอัปเดตจากโค้ดในเครื่องโดยไม่ดึงจาก Git (กรณีทดสอบออฟไลน์):
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\deployment\Deploy_Procurement.ps1 -SkipGitPull
+  ```
+
+---
+
+## 3. กลไกการย้อนกลับอัตโนมัติ (Automatic Rollback)
+
+หากขั้นตอนที่ 3 ถึง 8 เกิดข้อผิดพลาด หรือ Health Check หลังรีสตาร์ทไม่ผ่าน (`HTTP 503` หรือพอร์ต `4102` ไม่ตอบสนอง):
+1. สคริปต์จะหยุดบริการ `ProcurementStandalone` ชั่วคราว
+2. คืนค่าโฟลเดอร์ `dist`, `backend`, `src` และไฟล์ `package*.json` จาก Snapshot ล่าสุดใน `D:\Backups\Procurement\Application\pre_deploy_*\`
+3. เริ่มต้นบริการ `ProcurementStandalone` ใหม่และตรวจสอบ `/health/ready` ซ้ำเพื่อให้ระบบกลับมาใช้งานได้ทันที

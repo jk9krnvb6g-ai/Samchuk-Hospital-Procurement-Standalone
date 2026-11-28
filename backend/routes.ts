@@ -23,6 +23,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import {
   checkBackdatedChronologyTx,
@@ -31,6 +32,7 @@ import {
   generateMasterSequenceTx,
   generateOfficialNumberTx,
   getActiveDbEngine,
+  validateDatabaseCompatibility,
   withTransaction,
 } from './db';
 import {
@@ -463,13 +465,30 @@ async function fetchHydratedProcurements(options?: {
 }
 
 // ============================================================================
-// 1. Health & Readiness Endpoints
+// 1. Health, Readiness & Version Endpoints (Phase 11 — Application Monitoring)
+//    - /health/live    : ตรวจสอบสถานะโปรเซสของแอปพลิเคชัน (HTTP 200)
+//    - /health/ready   : ตรวจสอบการเชื่อมต่อฐานข้อมูลและความเข้ากันได้ของ Schema (HTTP 200 หรือ 503)
+//    - /health/version : ตรวจสอบเวอร์ชันของระบบ, Build Version, Git Commit และ Timestamp
 // ============================================================================
 
-router.get('/health/live', (_req: Request, res: Response) => {
+router.get('/health', (_req: Request, res: Response) => {
   res.json({
     status: 'UP',
-    service: 'Samchuk Hospital Procurement Standalone Service',
+    service: 'ProcurementStandalone',
+    engine: getActiveDbEngine(),
+    standalone: true,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+router.get('/health/live', (_req: Request, res: Response) => {
+  res.status(200).json({
+    status: 'UP',
+    healthy: true,
+    service: 'ProcurementStandalone',
+    displayName: 'Samchuk Hospital Procurement Standalone Service',
+    pid: process.pid,
+    uptimeSeconds: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
   });
 });
@@ -477,17 +496,52 @@ router.get('/health/live', (_req: Request, res: Response) => {
 router.get('/health/ready', async (_req: Request, res: Response) => {
   try {
     await dbQuery(`SELECT 1 AS ok`);
-    res.json({
+    const compat = await validateDatabaseCompatibility();
+    if (!compat.compatible) {
+      res.status(503).json({
+        status: 'NOT_READY',
+        healthy: false,
+        databaseConnected: true,
+        schemaCompatible: false,
+        databaseEngine: getActiveDbEngine(),
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    res.status(200).json({
       status: 'READY',
+      healthy: true,
+      databaseConnected: true,
+      schemaCompatible: true,
       databaseEngine: getActiveDbEngine(),
       timestamp: new Date().toISOString(),
     });
-  } catch (err: any) {
+  } catch {
     res.status(503).json({
       status: 'NOT_READY',
-      error: 'Database connectivity check failed',
+      healthy: false,
+      databaseConnected: false,
+      schemaCompatible: false,
+      error: 'Database connectivity or readiness check failed',
+      timestamp: new Date().toISOString(),
     });
   }
+});
+
+router.get('/health/version', (_req: Request, res: Response) => {
+  res.status(200).json({
+    status: 'OK',
+    service: 'ProcurementStandalone',
+    applicationVersion: process.env.APP_VERSION || '2.0.0',
+    buildVersion: process.env.BUILD_VERSION || '2.0.0-production-hardening-v1',
+    gitCommit: process.env.GIT_COMMIT || 'production-hardening-v1',
+    buildTimestamp: process.env.BUILD_TIMESTAMP || '2026-11-27T00:00:00.000Z',
+    nodeVersion: process.version,
+    frontendBasePath: process.env.FRONTEND_BASE_PATH || '/Procurement/',
+    apiBasePath: process.env.API_BASE_PATH || '/api/Procurement',
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // ============================================================================
@@ -3105,12 +3159,40 @@ router.put(
 //    - คำนวณค่า Hash SHA-256 เพื่อรับรองความถูกต้องของข้อมูลก่อนกู้คืนทุกครั้ง
 // ============================================================================
 
-const BACKUP_DIR = path.resolve(process.cwd(), 'data', 'backups');
-
-function ensureBackupDir(): void {
-  if (!fs.existsSync(BACKUP_DIR)) {
-    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+function getBackupDir(): string {
+  // ในโหมด Automated Test ให้แยกโฟลเดอร์ Backup ไปที่ Temp Directory เพื่อไม่ให้สร้างไฟล์ค้างใน Git Repository
+  if (process.env.NODE_ENV === 'test' && !process.env.BACKUP_DIR) {
+    return path.join(os.tmpdir(), 'samchuk_procurement_test_backups');
   }
+  const configured = process.env.BACKUP_DIR?.trim();
+  if (configured) {
+    if (process.platform !== 'win32' && /^[A-Za-z]:[/\\]/.test(configured)) {
+      return path.resolve(process.cwd(), 'data', 'backups');
+    }
+    return path.resolve(configured);
+  }
+  return path.resolve(process.cwd(), 'data', 'backups');
+}
+
+function ensureBackupDir(): string {
+  const dir = getBackupDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+/**
+ * ตรวจสอบและจำกัดขอบเขต Path ของไฟล์สำรองข้อมูลเพื่อป้องกัน Path Traversal (เช่น ../../.env)
+ */
+function resolveSafeBackupFilePath(filename: string): string {
+  const baseDir = ensureBackupDir();
+  const safeBaseName = path.basename(String(filename || ''));
+  const resolved = path.resolve(baseDir, safeBaseName);
+  if (!resolved.startsWith(baseDir + path.sep)) {
+    throw new Error('Invalid backup filename path traversal attempt blocked');
+  }
+  return resolved;
 }
 
 router.get(
@@ -3218,7 +3300,7 @@ router.post(
       };
 
       const serialized = JSON.stringify(fullEnvelope, null, 2);
-      const filePath = path.join(BACKUP_DIR, filename);
+      const filePath = resolveSafeBackupFilePath(filename);
       fs.writeFileSync(filePath, serialized, 'utf8');
       const sizeBytes = Buffer.byteLength(serialized, 'utf8');
 
@@ -3279,7 +3361,7 @@ router.get(
       res.status(404).json({ success: false, message: 'ไม่พบประวัติไฟล์สำรองข้อมูล' });
       return;
     }
-    const filePath = path.join(BACKUP_DIR, rows[0].filename);
+    const filePath = resolveSafeBackupFilePath(rows[0].filename);
     if (!fs.existsSync(filePath)) {
       res.status(404).json({ success: false, message: 'ไม่พบไฟล์สำรองข้อมูลบนดิสก์เซิร์ฟเวอร์' });
       return;
@@ -3287,7 +3369,7 @@ router.get(
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${rows[0].filename}"`
+      `attachment; filename="${path.basename(rows[0].filename)}"`
     );
     res.send(fs.readFileSync(filePath, 'utf8'));
   }
@@ -3304,7 +3386,7 @@ router.post(
     if (!targetEnvelope && backupId) {
       const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
       if (rows.length > 0) {
-        const filePath = path.join(BACKUP_DIR, rows[0].filename);
+        const filePath = resolveSafeBackupFilePath(rows[0].filename);
         if (fs.existsSync(filePath)) {
           targetEnvelope = JSON.parse(fs.readFileSync(filePath, 'utf8'));
         }
@@ -3360,7 +3442,7 @@ router.post(
     if (!targetEnvelope && backupId) {
       const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
       if (rows.length > 0) {
-        const filePath = path.join(BACKUP_DIR, rows[0].filename);
+        const filePath = resolveSafeBackupFilePath(rows[0].filename);
         if (fs.existsSync(filePath)) {
           targetEnvelope = JSON.parse(fs.readFileSync(filePath, 'utf8'));
         }
@@ -3622,4 +3704,17 @@ router.post(
   }
 );
 
+// ============================================================================
+// 10. Unknown API Endpoint Handler (JSON 404 — Phase 4 Requirement)
+//     API ที่ไม่มีอยู่ต้องตอบกลับเป็น JSON 404 เสมอ ห้ามส่ง index.html กลับไป
+// ============================================================================
+router.use((req: Request, res: Response) => {
+  res.status(404).json({
+    success: false,
+    code: 'API_ENDPOINT_NOT_FOUND',
+    message: `ไม่พบ API Endpoint ที่ร้องขอ (${req.method} ${req.originalUrl})`,
+  });
+});
+
 export default router;
+

@@ -1,8 +1,49 @@
+# Dependencies
 node_modules/
+
+# Build outputs
 build/
 dist/
 coverage/
-.DS_Store
-*.log
-.env*
+server.js
+
+# Environment & Runtime Configuration (NEVER commit secrets)
+.env
+.env.*
 !.env.example
+Config/
+runtime.config.json
+
+# Logs
+logs/
+Logs/
+*.log
+npm-debug.log*
+
+# Databases & Backups (NEVER commit runtime or production data)
+data/
+backups/
+Backups/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.sql.gz
+*.bak
+
+# TLS / HTTPS Certificates & Private Keys (NEVER commit private keys)
+certs/
+Certs/
+*.key
+*.pfx
+*.pem
+*.crt
+*.csr
+*.p12
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json

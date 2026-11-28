@@ -1,14 +1,23 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import {defineConfig} from 'vite';
+import { defineConfig } from 'vite';
 
 export default defineConfig(() => {
+  // Normalize base path so both '/Procurement/' (Production Target) and custom base paths work
+  const rawBase = process.env.FRONTEND_BASE_PATH || '/Procurement/';
+  const normalizedBase = rawBase.startsWith('/')
+    ? rawBase.endsWith('/')
+      ? rawBase
+      : `${rawBase}/`
+    : `/${rawBase.endsWith('/') ? rawBase : `${rawBase}/`}`;
+
   return {
+    base: normalizedBase,
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

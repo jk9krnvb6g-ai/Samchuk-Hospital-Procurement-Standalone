@@ -1,0 +1,55 @@
+<!--
+  =============================================================================
+  WinSW Configuration — Samchuk Hospital Procurement Standalone
+  Service ID      : ProcurementStandalone
+  Display Name    : Samchuk Hospital Procurement Standalone
+  Target Server   : Windows Server 2025 Standard (10.2.0.23)
+  HTTPS Port      : 4102
+  Working Dir     : D:\WebApps\Procurement\App
+  =============================================================================
+-->
+<service>
+  <id>ProcurementStandalone</id>
+  <name>Samchuk Hospital Procurement Standalone</name>
+  <description>ระบบทะเบียนคุมพัสดุ โรงพยาบาลสามชุก จังหวัดสุพรรณบุรี (Standalone Single-Port HTTPS Service Port 4102)</description>
+
+  <!-- Executable: Node.js runtime -->
+  <executable>C:\Program Files\nodejs\node.exe</executable>
+  <arguments>--import tsx server.ts</arguments>
+
+  <!-- Standard Directory Structure -->
+  <workingdirectory>D:\WebApps\Procurement\App</workingdirectory>
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+
+  <!-- Environment Variables -->
+  <env name="NODE_ENV" value="production" />
+  <env name="HOST" value="0.0.0.0" />
+  <env name="PORT" value="4102" />
+  <env name="FRONTEND_BASE_PATH" value="/Procurement/" />
+  <env name="API_BASE_PATH" value="/api/Procurement" />
+  <env name="HTTPS_ENABLED" value="true" />
+  <env name="HTTPS_CERT_PATH" value="D:/WebApps/Procurement/Certs/server.crt" />
+  <env name="HTTPS_KEY_PATH" value="D:/WebApps/Procurement/Certs/server.key" />
+  <env name="LOG_DIR" value="D:/WebApps/Procurement/Logs" />
+  <env name="BACKUP_DIR" value="D:/Backups/Procurement" />
+
+  <!-- Graceful Shutdown -->
+  <stoptimeout>15sec</stoptimeout>
+
+  <!-- Windows Service Auto-Recovery Policy (Phase 8) -->
+  <!-- First Failure: 5s, Second Failure: 30s, Subsequent: 60s -->
+  <onfailure action="restart" delay="5 sec" />
+  <onfailure action="restart" delay="30 sec" />
+  <onfailure action="restart" delay="60 sec" />
+  <resetfailure>1 day</resetfailure>
+
+  <!-- Windows Service Wrapper Log Rotation -->
+  <logpath>D:\WebApps\Procurement\Logs\Service</logpath>
+  <log mode="roll-by-size-time">
+    <sizeThreshold>10240</sizeThreshold>
+    <pattern>yyyyMMdd</pattern>
+    <autoRollAtTime>00:00:00</autoRollAtTime>
+    <keepFiles>30</keepFiles>
+  </log>
+</service>

@@ -2,12 +2,13 @@ name: Samchuk Procurement Standalone CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, production-hardening-v1]
   pull_request:
-    branches: [main]
+    branches: [main, production-hardening-v1]
 
 jobs:
-  verify-and-test:
+  windows-build-and-test:
+    name: Windows Server Build & Regression Tests
     runs-on: windows-latest
     env:
       NODE_ENV: test
@@ -19,20 +20,70 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js (Target 26.13.1 with fallback to LTS in runner)
+      - name: Setup Node.js LTS
         uses: actions/setup-node@v4
         with:
-          node-version-file: ".nvmrc"
+          node-version: "22.x"
           cache: "npm"
 
-      - name: Install Dependencies
+      - name: Install Dependencies (Deterministic npm ci)
         run: npm ci
 
       - name: TypeScript & Lint Verification
         run: npm run lint
 
-      - name: Run Unit, Integration, RBAC & 100-Request Concurrency Tests
+      - name: Production Build Verification (/Procurement/)
+        run: npm run build
+
+      - name: Run Full 45-Case Regression & 100-Request Concurrency Suite
         run: npm test
 
-      - name: Production Build Verification
-        run: npm run build
+  mysql-integration-and-concurrency:
+    name: MySQL 8.0 Schema Compatibility & 100-Request Concurrency Suite
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci_mysql_root_password_only
+          MYSQL_DATABASE: procurement_ci_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pci_mysql_root_password_only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    env:
+      NODE_ENV: test
+      PROCUREMENT_DB_ENGINE: mysql
+      PROCUREMENT_DB_HOST: 127.0.0.1
+      PROCUREMENT_DB_PORT: "3306"
+      PROCUREMENT_DB_NAME: procurement_ci_test
+      PROCUREMENT_DB_USER: root
+      PROCUREMENT_DB_PASSWORD: ci_mysql_root_password_only
+      ALLOW_SQLITE_FALLBACK: "false"
+      SESSION_SECRET: "ci_mysql_test_secret_at_least_32_characters_long_2570"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.x"
+          cache: "npm"
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Apply Approved Non-Destructive Schema Migration to Isolated CI MySQL
+        run: npx tsx scripts/db-migrate.ts --approve-migrations
+
+      - name: Run Read-Only MySQL Schema Compatibility Audit
+        run: npm run db:audit
+
+      - name: Run Automated Regression & MySQL Concurrency Tests
+        run: npm test

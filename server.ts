@@ -21,7 +21,11 @@ export { createApp, startServer };
 
 // ถ้ารันไฟล์นี้โดยตรง (เช่นผ่านคำสั่ง `tsx server.ts` หรือ `node --import tsx server.ts`)
 // และไม่ได้อยู่ในโหมดรันชุดทดสอบอัตโนมัติ (Automated Test) ให้เปิดพอร์ต 3000 ทันที
-if (process.env.PROCUREMENT_TEST_MODE !== 'true') {
+if (
+  process.env.PROCUREMENT_TEST_MODE !== 'true' &&
+  process.env.NODE_ENV !== 'test' &&
+  !process.env.VITEST
+) {
   startServer().catch((err) => {
     console.error('[FATAL] Failed to start Procurement OS Server:', err);
     process.exit(1);

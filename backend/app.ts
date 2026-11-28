@@ -3,76 +3,301 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * ============================================================================
- * [BACKEND] ตัวจัดการสร้างเซิร์ฟเวอร์ Express และการเชื่อมต่อ Frontend (Server Application Factory)
- * ระบบทะเบียนคุมพัสดุ โรงพยาบาลสามชุก จังหวัดสุพรรณบุรี (Standalone Edition)
+ * [BACKEND] เซิร์ฟเวอร์ HTTPS Single-Port และการกำหนดเส้นทาง (HTTPS Server & Routing Factory)
+ * ระบบทะเบียนคุมพัสดุ โรงพยาบาลสามชุก จังหวัดสุพรรณบุรี (Standalone Production Hardening V1.0)
  * ============================================================================
  *
- * ไฟล์นี้ทำหน้าที่:
- * 1. เริ่มต้นระบบฐานข้อมูล (`initDatabase()`)
- * 2. สร้าง Express Application พร้อมตั้งค่า Security Headers มาตรฐาน
- * 3. ผูก REST API ทั้งหมดไว้ที่เส้นทาง `/api/Procurement`
- * 4. เชื่อมต่อกับฝั่ง Frontend (`/src`):
- *    - ในโหมดพัฒนา (Development): ใช้ Vite Middleware เพื่อคอมไพล์ React UI แบบทันที
- *    - ในโหมดใช้งานจริง (Production): เสิร์ฟไฟล์ Static ความเร็วสูงจากโฟลเดอร์ `/dist`
+ * คุณสมบัติสำคัญ (Phase 2, 3, 4, 7):
+ * 1. Single-Port HTTPS Architecture (พอร์ต 4102):
+ *    - โปรเซส Node.js + Express เดียวรับผิดชอบทั้ง HTTPS Server, Frontend (`/Procurement/`)
+ *      และ Backend REST API (`/api/Procurement/`)
+ *    - ในโหมด Production บังคับใช้ HTTPS เท่านั้น (ห้าม Fallback ไป HTTP)
+ *    - ตรวจสอบไฟล์ Certificate และ Private Key ด้วย `tls.createSecureContext` ก่อนเปิดพอร์ต
+ * 2. การป้องกันการเข้าถึงไฟล์ความลับผ่าน HTTP (Sensitive File Confinement):
+ *    - บล็อกการดาวน์โหลด `.env`, `*.sqlite`, `*.db`, `*.key`, `*.pem`, `*.pfx`, `/data/*`, `/backups/*`
+ * 3. การจัดการเส้นทาง API และ SPA Fallback:
+ *    - เส้นทาง `/api/*` ที่ไม่มีอยู่จะตอบกลับเป็น JSON 404 เสมอ (ไม่ส่ง `index.html`)
+ *    - เส้นทางภายใต้ `/Procurement/*` รองรับการ Refresh หน้าเว็บ (SPA Fallback)
  */
 
 import dotenv from 'dotenv';
-import express from 'express';
+import express, { NextFunction, Request, Response } from 'express';
+import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import path from 'path';
+import tls from 'tls';
 import { createServer as createViteServer } from 'vite';
-import { getActiveDbEngine, initDatabase } from './db';
+import { closeDatabase, getActiveDbEngine, initDatabase } from './db';
+import { logger } from './logger';
 import procurementRouter from './routes';
 
 dotenv.config();
 
+export interface HttpsCredentials {
+  cert: string;
+  key: string;
+  certPath: string;
+  keyPath: string;
+}
+
+/**
+ * ตรวจสอบความพร้อมและความถูกต้องของใบรับรอง HTTPS (Certificate & Private Key)
+ * - ในโหมด Production (`NODE_ENV=production`) บังคับต้องเปิด `HTTPS_ENABLED=true` เสมอ
+ * - ตรวจสอบว่าไฟล์มีอยู่จริง อ่านได้ และมีโครงสร้าง PEM ที่เข้าคู่กันได้จริง
+ */
+export function validateHttpsCredentials(
+  env: NodeJS.ProcessEnv = process.env
+): HttpsCredentials | null {
+  const isProd = env.NODE_ENV === 'production';
+  const httpsEnabled = String(env.HTTPS_ENABLED || '').toLowerCase() === 'true';
+
+  if (isProd && !httpsEnabled) {
+    throw new Error(
+      '[FAIL-CLOSED] Production requires HTTPS_ENABLED=true. HTTP fallback is strictly forbidden in production.'
+    );
+  }
+
+  if (!httpsEnabled) {
+    return null;
+  }
+
+  const certPath = env.HTTPS_CERT_PATH?.trim();
+  const keyPath = env.HTTPS_KEY_PATH?.trim();
+
+  if (!certPath || !keyPath) {
+    throw new Error(
+      '[FAIL-CLOSED] HTTPS_ENABLED=true requires both HTTPS_CERT_PATH and HTTPS_KEY_PATH to be configured.'
+    );
+  }
+
+  const resolvedCertPath = path.resolve(certPath);
+  const resolvedKeyPath = path.resolve(keyPath);
+
+  if (!fs.existsSync(resolvedCertPath)) {
+    throw new Error(
+      `[FAIL-CLOSED] HTTPS Certificate file not found at: ${resolvedCertPath}`
+    );
+  }
+
+  if (!fs.existsSync(resolvedKeyPath)) {
+    throw new Error(
+      `[FAIL-CLOSED] HTTPS Private Key file not found at: ${resolvedKeyPath}`
+    );
+  }
+
+  let cert = '';
+  let key = '';
+  try {
+    cert = fs.readFileSync(resolvedCertPath, 'utf8');
+    key = fs.readFileSync(resolvedKeyPath, 'utf8');
+  } catch (err: any) {
+    throw new Error(
+      `[FAIL-CLOSED] Unable to read HTTPS Certificate or Private Key (${
+        err?.message || 'read error'
+      }).`
+    );
+  }
+
+  if (
+    !cert.includes('-----BEGIN CERTIFICATE-----') ||
+    !key.includes('PRIVATE KEY-----')
+  ) {
+    throw new Error(
+      '[FAIL-CLOSED] Invalid PEM format in HTTPS_CERT_PATH or HTTPS_KEY_PATH.'
+    );
+  }
+
+  try {
+    tls.createSecureContext({
+      cert,
+      key,
+      minVersion: 'TLSv1.2',
+    });
+  } catch (err: any) {
+    throw new Error(
+      `[FAIL-CLOSED] Invalid TLS Certificate or Private Key pair (${
+        err?.message || 'TLS context error'
+      }).`
+    );
+  }
+
+  return {
+    cert,
+    key,
+    certPath: resolvedCertPath,
+    keyPath: resolvedKeyPath,
+  };
+}
+
+/**
+ * ปรับรูปแบบ Base Path ให้ขึ้นต้นด้วย `/` และลงท้ายด้วย `/` เสมอ (เช่น `/Procurement/`)
+ */
+export function normalizeFrontendBasePath(raw?: string): string {
+  const cleaned = (raw || '/Procurement/').trim();
+  const withLeading = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
+}
+
+/**
+ * ปรับรูปแบบ API Base Path ให้ขึ้นต้นด้วย `/` และไม่ลงท้ายด้วย `/` (เช่น `/api/Procurement`)
+ */
+export function normalizeApiBasePath(raw?: string): string {
+  const cleaned = (raw || '/api/Procurement').trim();
+  const withLeading = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return withLeading.length > 1 && withLeading.endsWith('/')
+    ? withLeading.slice(0, -1)
+    : withLeading;
+}
+
+const BLOCKED_PATH_REGEX =
+  /(^|\/)(\.env(\..+)?|\.git(\/.*)?|.*\.(sqlite|sqlite-wal|sqlite-shm|db|key|pem|pfx|p12|crt|csr|sql|bak)|data(\/.*)?|backups(\/.*)?|backend(\/.*)?|migrations(\/.*)?|scripts(\/.*)?|deployment(\/.*)?|service(\/.*)?)$/i;
+
 /**
  * สร้างและตั้งค่า Express Application
- * @param options.attachFrontend กำหนดว่าจะให้เสิร์ฟหน้าเว็บ Frontend ด้วยหรือไม่
- * @param options.skipVite กำหนดให้ข้ามการโหลด Vite Middleware (เช่น เมื่อรันชุดทดสอบใน `/tests`)
  */
 export async function createApp(options?: {
   attachFrontend?: boolean;
   skipVite?: boolean;
 }) {
-  // 1. เริ่มต้นฐานข้อมูลและรัน Safe Schema Migration อัตโนมัติ
   await initDatabase();
 
   const app = express();
+  app.disable('x-powered-by');
 
-  // 2. ตั้งค่าให้รับส่งข้อมูล JSON ขนาดใหญ่ได้สูงสุด 25MB (รองรับการอัปโหลดไฟล์ JSON สำรองข้อมูลขนาดใหญ่)
-  app.use(express.json({ limit: '25mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+  const frontendBasePath = normalizeFrontendBasePath(process.env.FRONTEND_BASE_PATH);
+  const frontendMountPath =
+    frontendBasePath.length > 1 && frontendBasePath.endsWith('/')
+      ? frontendBasePath.slice(0, -1)
+      : frontendBasePath;
+  const apiBasePath = normalizeApiBasePath(process.env.API_BASE_PATH);
 
-  // 3. ตั้งค่า HTTP Security Headers เพื่อความปลอดภัยของระบบสารสนเทศโรงพยาบาล
-  app.use((_req, res, next) => {
+  // 1. ตั้งค่า HTTP Security Headers มาตรฐานระดับองค์กร (Phase 7 Security Hardening)
+  app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=(), payment=()'
+    );
+    if (
+      process.env.NODE_ENV === 'production' ||
+      String(process.env.HTTPS_ENABLED).toLowerCase() === 'true'
+    ) {
+      res.setHeader(
+        'Strict-Transport-Security',
+        'max-age=31536000; includeSubDomains'
+      );
+    }
+
+    // บันทึก Access Log สำหรับการเรียก API
+    if (req.path.startsWith('/api/')) {
+      logger.access(`${req.method} ${req.originalUrl}`, {
+        ip: req.ip || req.socket.remoteAddress,
+      });
+    }
     next();
   });
 
-  // 4. ผูกเส้นทาง API หลักของระบบทะเบียนคุมพัสดุ
-  app.use('/api/Procurement', procurementRouter);
+  // 2. ป้องกันการดาวน์โหลดไฟล์ความลับ ฐานข้อมูล ไฟล์สำรองข้อมูล และ Certificate ผ่าน HTTP
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    let decodedPath = req.path;
+    try {
+      decodedPath = decodeURIComponent(req.path);
+    } catch {
+      res.status(400).json({
+        success: false,
+        code: 'MALFORMED_URI',
+        message: 'รูปแบบ URL ไม่ถูกต้อง',
+      });
+      return;
+    }
 
-  // 5. เชื่อมต่อส่วนแสดงผล Frontend (React SPA)
+    if (
+      !decodedPath.startsWith('/api/') &&
+      (decodedPath.includes('..') || BLOCKED_PATH_REGEX.test(decodedPath))
+    ) {
+      logger.security('Blocked unauthorized access attempt to protected file path', {
+        path: decodedPath,
+        ip: req.ip || req.socket.remoteAddress,
+      });
+      res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN_RESOURCE',
+        message: 'ไม่อนุญาตให้เข้าถึงไฟล์ระบบหรือไฟล์ความลับผ่านเว็บเซิร์ฟเวอร์',
+      });
+      return;
+    }
+    next();
+  });
+
+  // 3. จำกัดขนาด Request Body สูงสุด 25MB (รองรับการกู้คืนไฟล์สำรองข้อมูล JSON)
+  app.use(express.json({ limit: '25mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+  // 4. ผูกเส้นทาง Backend REST API (`/api/Procurement`)
+  app.use(apiBasePath, procurementRouter);
+  if (apiBasePath !== '/api/Procurement') {
+    app.use('/api/Procurement', procurementRouter);
+  }
+
+  // 5. เส้นทาง `/api/*` อื่นๆ ที่ไม่ตรงกับ API ใดเลย ต้องตอบ JSON 404 เสมอ (ห้ามส่ง index.html)
+  app.use('/api', (req: Request, res: Response) => {
+    res.status(404).json({
+      success: false,
+      code: 'API_NOT_FOUND',
+      message: `ไม่พบเส้นทาง API ที่ระบุ (${req.method} ${req.originalUrl})`,
+    });
+  });
+
+  // 6. เชื่อมต่อส่วนแสดงผล Frontend ภายใต้ `/Procurement/` (และรองรับ `/` สำหรับการ Redirect/Preview)
   const shouldServeFrontend =
     options?.attachFrontend !== false && options?.skipVite !== true;
 
   if (shouldServeFrontend) {
-    if (process.env.NODE_ENV !== 'production') {
-      // โหมดพัฒนา: ใช้ Vite Server Middleware
+    const distPath = path.join(process.cwd(), 'dist');
+    const distIndexHtml = path.join(distPath, 'index.html');
+    const useStaticDist =
+      process.env.NODE_ENV === 'production' ||
+      (process.env.NODE_ENV === 'test' && fs.existsSync(distIndexHtml));
+
+    if (!useStaticDist) {
+      // โหมดพัฒนา (Development): ใช้ Vite Dev Middleware
       const vite = await createViteServer({
         server: { middlewareMode: true },
         appType: 'spa',
       });
       app.use(vite.middlewares);
     } else {
-      // โหมดใช้งานจริง (Production): เสิร์ฟไฟล์ที่ Build แล้วจากโฟลเดอร์ dist/
-      const distPath = path.join(process.cwd(), 'dist');
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
-      });
+      // โหมดใช้งานจริง (Production): เสิร์ฟ Static Files จาก dist/ ภายใต้ /Procurement/
+      app.use(frontendMountPath, express.static(distPath, { index: false }));
+      app.use('/', express.static(distPath, { index: false }));
+
+      // Redirect `/Procurement` (ไม่มี /) ไปยัง `/Procurement/`
+      if (frontendMountPath !== '/') {
+        app.get(frontendMountPath, (_req: Request, res: Response) => {
+          res.redirect(302, frontendBasePath);
+        });
+      }
+
+      // SPA Fallback สำหรับทุกหน้าภายใต้ `/Procurement/*` และ `/`
+      const sendSpaIndex = (_req: Request, res: Response) => {
+        if (fs.existsSync(distIndexHtml)) {
+          res.sendFile(distIndexHtml);
+        } else {
+          res
+            .status(200)
+            .type('html')
+            .send(
+              '<!doctype html><html lang="th"><head><meta charset="utf-8"><title>Samchuk Hospital Procurement Standalone</title></head><body><div id="root"></div></body></html>'
+            );
+        }
+      };
+
+      app.get(`${frontendMountPath}/*`, sendSpaIndex);
+      app.get('*', sendSpaIndex);
     }
   }
 
@@ -80,15 +305,79 @@ export async function createApp(options?: {
 }
 
 /**
- * เริ่มต้นเปิดพอร์ต HTTP Server (ค่าเริ่มต้น: พอร์ต 3000)
+ * สร้าง HTTP หรือ HTTPS Server Instance ตามการตั้งค่าสภาพแวดล้อม
+ * - ในโหมด Production: บังคับสร้าง HTTPS Server เท่านั้น (Fail-Closed หาก Certificate ไม่ถูกต้อง)
+ */
+export async function createProtocolServer(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { attachFrontend?: boolean; skipVite?: boolean }
+): Promise<{
+  server: http.Server | https.Server;
+  protocol: 'http' | 'https';
+  host: string;
+  port: number;
+}> {
+  const creds = validateHttpsCredentials(env);
+  const app = await createApp(options);
+  const host = env.HOST || '0.0.0.0';
+  const defaultPort = env.NODE_ENV === 'production' ? 4102 : 3000;
+  const port = Number(env.PORT || defaultPort);
+
+  if (creds) {
+    const httpsServer = https.createServer(
+      {
+        cert: creds.cert,
+        key: creds.key,
+        minVersion: 'TLSv1.2',
+      },
+      app
+    );
+    return { server: httpsServer, protocol: 'https', host, port };
+  }
+
+  const httpServer = http.createServer(app);
+  return { server: httpServer, protocol: 'http', host, port };
+}
+
+/**
+ * เริ่มต้นรันเซิร์ฟเวอร์หลัก พร้อมระบบ Graceful Shutdown สำหรับ Windows Service (WinSW)
  */
 export async function startServer() {
-  const PORT = Number(process.env.PORT || 3000);
-  const app = await createApp({ attachFrontend: true });
-
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(
-      `[Procurement OS Standalone] Server listening on http://0.0.0.0:${PORT} (DB: ${getActiveDbEngine()})`
-    );
+  const { server, protocol, host, port } = await createProtocolServer(process.env, {
+    attachFrontend: true,
   });
+
+  const frontendBasePath = normalizeFrontendBasePath(process.env.FRONTEND_BASE_PATH);
+  const apiBasePath = normalizeApiBasePath(process.env.API_BASE_PATH);
+
+  server.listen(port, host, () => {
+    const msg = `[ProcurementStandalone] ${protocol.toUpperCase()} Server listening on ${protocol}://${host}:${port}${frontendBasePath} (API: ${apiBasePath}, DB: ${getActiveDbEngine()}, PID: ${process.pid})`;
+    console.log(msg);
+    logger.info(msg, {
+      protocol,
+      host,
+      port,
+      frontendBasePath,
+      apiBasePath,
+      engine: getActiveDbEngine(),
+      pid: process.pid,
+    });
+  });
+
+  const shutdown = async (signal: string) => {
+    logger.info(`Received ${signal}. Starting graceful shutdown of ProcurementStandalone...`);
+    server.close(async () => {
+      await closeDatabase();
+      logger.info('ProcurementStandalone shutdown complete.');
+      process.exit(0);
+    });
+    setTimeout(() => {
+      process.exit(1);
+    }, 10_000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+
+  return server;
 }
