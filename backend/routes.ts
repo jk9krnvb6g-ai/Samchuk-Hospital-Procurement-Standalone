@@ -1,0 +1,3625 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * ============================================================================
+ * [BACKEND] ระบบจัดการเส้นทาง API และกฎการควบคุมสิทธิ์ (REST API Router & RBAC Controller)
+ * ระบบทะเบียนคุมพัสดุ โรงพยาบาลสามชุก จังหวัดสุพรรณบุรี (Standalone Edition)
+ * ============================================================================
+ *
+ * ไฟล์นี้รวบรวม REST API Endpoints ทั้งหมดภายใต้เส้นทาง `/api/Procurement/*` แบ่งเป็น 9 หมวดหมู่:
+ *   1. ระบบรักษาความปลอดภัย, Rate Limit, CAPTCHA และ RBAC Middleware (`requireAuth`, `requireRole`)
+ *   2. ระบบยืนยันตัวตนและสมัครสมาชิก (`/auth/login`, `/auth/logout`, `/auth/me`, `/auth/register`)
+ *   3. ระบบประมวลผลข้อมูล Dashboard ภาพรวม และ Executive Dashboard 4 ไตรมาส (`/dashboard/*`)
+ *   4. ระบบจัดการทะเบียนคุมพัสดุหลัก PO, HO, OTHER (`/procurements/*`)
+ *   5. ระบบบันทึกเลขรายงานขอซื้อ/จ้าง (ขั้นตอนที่ 2) และใบตรวจรับพัสดุ (ขั้นตอนที่ 3)
+ *   6. ระบบจัดการข้อมูลหลัก: กลุ่มงาน (`/work-groups`), ฝ่าย/งาน (`/departments`), หมวดพัสดุ (`/categories`)
+ *   7. ระบบจัดการบัญชีผู้ใช้งานและการอนุมัติสมาชิกใหม่ (`/users`, `/registrations/pending`)
+ *   8. ระบบบันทึกประวัติการใช้งาน (`/audit-logs`) และการตั้งค่าระบบ (`/settings`)
+ *   9. ระบบสำรองข้อมูลและกู้คืนข้อมูลพร้อมตรวจสอบรหัส SHA-256 Checksum (`/backups/*`)
+ */
+
+import express, { Request, Response, NextFunction } from 'express';
+import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import {
+  checkBackdatedChronologyTx,
+  dbExecute,
+  dbQuery,
+  generateMasterSequenceTx,
+  generateOfficialNumberTx,
+  getActiveDbEngine,
+  withTransaction,
+} from './db';
+import {
+  extractMasterSequencePrefix,
+  formatMasterSequenceNumber,
+  formatOfficialNumber,
+  getFiscalQuarter,
+  getFiscalYear,
+  parseMasterSequenceNumber,
+  parseOfficialRunningNumber,
+  resolveWorkGroupPrefix,
+  shouldIssueOfficialNumber,
+} from '../src/shared/numbering';
+import {
+  AuditAction,
+  AuditFieldChange,
+  ProcurementRecord,
+  ProcurementState,
+  RecordType,
+  UserRole,
+} from '../src/types';
+
+export interface AuthenticatedUser {
+  id: string;
+  username: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  departmentId: string;
+  status: string;
+  tokenHash: string;
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      user?: AuthenticatedUser;
+    }
+  }
+}
+
+const router = express.Router();
+
+// ============================================================================
+// Security: Secret Management, Rate Limiting & CAPTCHA Store
+// ============================================================================
+
+function getSessionSecret(): string {
+  const envSecret = process.env.SESSION_SECRET;
+  if (process.env.NODE_ENV === 'production') {
+    if (!envSecret || envSecret.length < 16 || envSecret.includes('CHANGE_ME')) {
+      throw new Error(
+        '[SECURITY FAIL-CLOSED] SESSION_SECRET must be set to a strong secret (>=16 chars) in production.'
+      );
+    }
+    return envSecret;
+  }
+  return envSecret || 'dev_samchuk_standalone_test_hmac_secret_2570';
+}
+
+const loginRateLimitMap = new Map<string, { count: number; resetAt: number }>();
+
+function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  const windowMs = 60_000; // 1 minute
+  const maxAttempts = 25;
+  const entry = loginRateLimitMap.get(ip);
+  if (!entry || now > entry.resetAt) {
+    loginRateLimitMap.set(ip, { count: 1, resetAt: now + windowMs });
+    return { allowed: true };
+  }
+  entry.count += 1;
+  if (entry.count > maxAttempts) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.ceil((entry.resetAt - now) / 1000),
+    };
+  }
+  return { allowed: true };
+}
+
+function hashToken(rawToken: string): string {
+  return crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(rawToken)
+    .digest('hex');
+}
+
+function verifyPasswordHash(plainPassword: string, storedHash: string): boolean {
+  if (!plainPassword || !storedHash) return false;
+  if (
+    storedHash.startsWith('$2a$') ||
+    storedHash.startsWith('$2b$') ||
+    storedHash.startsWith('$2y$')
+  ) {
+    return bcrypt.compareSync(plainPassword, storedHash);
+  }
+  const a = Buffer.from(plainPassword);
+  const b = Buffer.from(storedHash);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function writeAuditLog(params: {
+  userId: string;
+  userName: string;
+  action: AuditAction;
+  recordId?: string | null;
+  requestId?: string | null;
+  details: string;
+  changes?: AuditFieldChange[];
+}): Promise<void> {
+  const id = `audit_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  await dbExecute(
+    `INSERT INTO audit_logs (
+      id, timestamp, user_id, user_name, action, record_id, request_id, details, changes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      Date.now(),
+      params.userId,
+      params.userName,
+      params.action,
+      params.recordId || null,
+      params.requestId || null,
+      params.details,
+      JSON.stringify(params.changes || []),
+    ]
+  );
+}
+
+// ============================================================================
+// Mandatory Authentication & Role-Based Access Control Middleware
+// ============================================================================
+
+export async function requireAuth(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED',
+        message: 'กรุณาเข้าสู่ระบบก่อนใช้งาน (Authentication Required)',
+      });
+      return;
+    }
+
+    const rawToken = authHeader.slice(7).trim();
+    if (!rawToken) {
+      res.status(401).json({
+        success: false,
+        code: 'INVALID_TOKEN',
+        message: 'ไม่พบ Token สำหรับยืนยันตัวตน',
+      });
+      return;
+    }
+
+    const tokenHash = hashToken(rawToken);
+    const now = Date.now();
+
+    const sessionRows = await dbQuery<{
+      token_hash: string;
+      user_id: string;
+      expires_at: number;
+      revoked_at: number | null;
+    }>(
+      `SELECT token_hash, user_id, expires_at, revoked_at
+       FROM sessions WHERE token_hash = ?`,
+      [tokenHash]
+    );
+
+    if (
+      sessionRows.length === 0 ||
+      sessionRows[0].revoked_at !== null ||
+      Number(sessionRows[0].expires_at) <= now
+    ) {
+      res.status(401).json({
+        success: false,
+        code: 'SESSION_EXPIRED',
+        message: 'เซสชันหมดอายุหรือถูกยกเลิกแล้ว กรุณาเข้าสู่ระบบใหม่',
+      });
+      return;
+    }
+
+    const userRows = await dbQuery<{
+      id: string;
+      username: string;
+      name: string;
+      email: string;
+      role: UserRole;
+      department_id: string;
+      status: string;
+    }>(
+      `SELECT id, username, name, email, role, department_id, status
+       FROM users WHERE id = ?`,
+      [sessionRows[0].user_id]
+    );
+
+    if (userRows.length === 0 || userRows[0].status !== 'ACTIVE') {
+      res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_INACTIVE',
+        message: 'บัญชีผู้ใช้งานไม่ได้อยู่ในสถานะเปิดใช้งาน (ACTIVE)',
+      });
+      return;
+    }
+
+    const u = userRows[0];
+    req.user = {
+      id: u.id,
+      username: u.username,
+      name: u.name,
+      email: u.email || '',
+      role: u.role,
+      departmentId: u.department_id || '',
+      status: u.status,
+      tokenHash,
+    };
+    next();
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      code: 'AUTH_ERROR',
+      message: 'เกิดข้อผิดพลาดในการตรวจสอบสิทธิ์ผู้ใช้งาน',
+    });
+  }
+}
+
+export function requireRole(allowedRoles: UserRole[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED',
+        message: 'กรุณาเข้าสู่ระบบก่อนใช้งาน',
+      });
+      return;
+    }
+    if (!allowedRoles.includes(req.user.role)) {
+      res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN_ROLE',
+        message: `สิทธิ์การใช้งานไม่เพียงพอ (ต้องการสิทธิ์: ${allowedRoles.join(' หรือ ')})`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+// ============================================================================
+// Helper: Hydrate Procurement Records with Linked Consideration, Receiving & State
+// ============================================================================
+
+function computeProcurementState(
+  isDeleted: boolean,
+  isLocked: boolean,
+  hasConsideration: boolean,
+  hasReceiving: boolean
+): ProcurementState {
+  if (isDeleted) return 'DELETED';
+  if (isLocked) return 'LOCKED';
+  if (hasReceiving) return 'RECEIVED';
+  if (hasConsideration) return 'PENDING_RECEIVING';
+  return 'PENDING_CONSIDERATION';
+}
+
+async function fetchHydratedProcurements(options?: {
+  includeDeleted?: boolean;
+  onlyDeleted?: boolean;
+  user?: AuthenticatedUser;
+}): Promise<ProcurementRecord[]> {
+  const [procRows, consRows, recvRows, deptRows, wgRows, userRows] = await Promise.all([
+    dbQuery(`SELECT * FROM procurements`),
+    dbQuery(`SELECT * FROM considerations`),
+    dbQuery(`SELECT * FROM receivings`),
+    dbQuery(`SELECT * FROM departments`),
+    dbQuery(`SELECT * FROM work_groups`),
+    dbQuery(`SELECT id, name, department_id FROM users`),
+  ]);
+
+  const consByProcId = new Map<string, any>();
+  for (const c of consRows) {
+    if (c.procurement_id) consByProcId.set(c.procurement_id, c);
+  }
+
+  const recvByProcId = new Map<string, any>();
+  for (const r of recvRows) {
+    if (r.procurement_id) recvByProcId.set(r.procurement_id, r);
+  }
+
+  const deptMap = new Map<string, any>();
+  for (const d of deptRows) deptMap.set(d.id, d);
+
+  const wgMap = new Map<string, any>();
+  for (const w of wgRows) wgMap.set(w.id, w);
+
+  const userMap = new Map<string, any>();
+  for (const u of userRows) userMap.set(u.id, u);
+
+  let records: ProcurementRecord[] = procRows.map((p) => {
+    const isDeleted = Boolean(p.is_deleted);
+    const isLocked = Boolean(p.is_locked);
+    const cons = consByProcId.get(p.id) || null;
+    const recv = recvByProcId.get(p.id) || null;
+    const dept = deptMap.get(p.department_id);
+    const wg = dept ? wgMap.get(dept.work_group_id) : null;
+    const creator = userMap.get(p.created_by);
+
+    const parsedAmount =
+      p.amount === null || p.amount === undefined || p.amount === ''
+        ? null
+        : Number(p.amount);
+
+    const hasCons = Boolean(
+      cons && cons.consideration_number && cons.consideration_number.trim() !== '-'
+    );
+    const hasRecv = Boolean(
+      recv && recv.delivery_note_no && recv.delivery_note_no.trim() !== '-'
+    );
+
+    return {
+      id: p.id,
+      requestId: p.request_id,
+      requestDate: p.request_date,
+      fiscalYear: Number(p.fiscal_year || getFiscalYear(p.request_date)),
+      category: p.category || '',
+      itemCount: Number(p.item_count ?? 1),
+      amount: parsedAmount,
+      company: p.company || '',
+      remarks: p.remarks || '',
+      officialNumber: p.official_number || null,
+      type: (p.type as RecordType) || RecordType.PURCHASE,
+      departmentId: p.department_id || '',
+      createdBy: p.created_by || '',
+      createdByName: creator?.name || p.created_by || 'ไม่ระบุ',
+      departmentName: dept?.name || 'ไม่ระบุฝ่าย',
+      workGroupId: dept?.work_group_id || '',
+      workGroupName: wg?.name || 'ไม่ระบุกลุ่มงาน',
+      createdAt: Number(p.created_at || 0),
+      updatedAt: Number(p.updated_at || p.created_at || 0),
+      isDeleted,
+      deletedAt: p.deleted_at ? Number(p.deleted_at) : null,
+      deletedBy: p.deleted_by || null,
+      deleteReason: p.delete_reason || null,
+      isLocked,
+      lockedAt: p.locked_at ? Number(p.locked_at) : null,
+      lockedBy: p.locked_by || null,
+      lockReason: p.lock_reason || null,
+      consideration: cons
+        ? {
+            id: cons.id,
+            procurementId: cons.procurement_id,
+            requestId: cons.request_id,
+            considerationNumber: cons.consideration_number,
+            considerationDate: cons.consideration_date,
+            createdBy: cons.created_by,
+            createdAt: Number(cons.created_at || 0),
+            updatedAt: Number(cons.updated_at || 0),
+          }
+        : null,
+      receiving: recv
+        ? {
+            id: recv.id,
+            procurementId: recv.procurement_id,
+            requestId: recv.request_id,
+            deliveryNoteNo: recv.delivery_note_no,
+            receiveDate: recv.receive_date,
+            createdBy: recv.created_by,
+            createdAt: Number(recv.created_at || 0),
+            updatedAt: Number(recv.updated_at || 0),
+          }
+        : null,
+      state: computeProcurementState(isDeleted, isLocked, hasCons, hasRecv),
+    };
+  });
+
+  if (options?.onlyDeleted) {
+    records = records.filter((r) => r.isDeleted);
+  } else if (!options?.includeDeleted) {
+    records = records.filter((r) => !r.isDeleted);
+  }
+
+  // Enforce Role-Based Department / WorkGroup Visibility on Backend
+  if (options?.user && options.user.role === 'USER') {
+    const userDept = deptMap.get(options.user.departmentId);
+    const userWgId = userDept?.work_group_id;
+    records = records.filter((r) => {
+      if (r.createdBy === options.user!.id) return true;
+      if (r.departmentId && r.departmentId === options.user!.departmentId) return true;
+      if (userWgId && r.workGroupId && r.workGroupId === userWgId) return true;
+      return false;
+    });
+  }
+
+  // Compute chronology warnings per work group, type, and fiscal year
+  const activeWithOfficial = records.filter((r) => !r.isDeleted && r.officialNumber);
+  for (const rec of activeWithOfficial) {
+    const recNum = parseOfficialRunningNumber(rec.officialNumber);
+    const recTime = new Date(rec.requestDate).getTime();
+    rec.hasChronologyWarning = activeWithOfficial.some((other) => {
+      if (
+        other.id === rec.id ||
+        other.type !== rec.type ||
+        other.fiscalYear !== rec.fiscalYear ||
+        other.workGroupId !== rec.workGroupId
+      ) {
+        return false;
+      }
+      const otherNum = parseOfficialRunningNumber(other.officialNumber);
+      const otherTime = new Date(other.requestDate).getTime();
+      return otherNum < recNum && otherTime > recTime;
+    });
+  }
+
+  // Sort by numeric Master Sequence (descending) then createdAt (descending)
+  records.sort((a, b) => {
+    if (b.fiscalYear !== a.fiscalYear) return b.fiscalYear - a.fiscalYear;
+    const seqA = parseMasterSequenceNumber(a.requestId);
+    const seqB = parseMasterSequenceNumber(b.requestId);
+    if (seqB !== seqA) return seqB - seqA;
+    return b.createdAt - a.createdAt;
+  });
+
+  return records;
+}
+
+// ============================================================================
+// 1. Health & Readiness Endpoints
+// ============================================================================
+
+router.get('/health/live', (_req: Request, res: Response) => {
+  res.json({
+    status: 'UP',
+    service: 'Samchuk Hospital Procurement Standalone Service',
+    timestamp: new Date().toISOString(),
+  });
+});
+
+router.get('/health/ready', async (_req: Request, res: Response) => {
+  try {
+    await dbQuery(`SELECT 1 AS ok`);
+    res.json({
+      status: 'READY',
+      databaseEngine: getActiveDbEngine(),
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    res.status(503).json({
+      status: 'NOT_READY',
+      error: 'Database connectivity check failed',
+    });
+  }
+});
+
+// ============================================================================
+// 2. Authentication & Session Endpoints (/auth/*)
+// ============================================================================
+
+router.post('/auth/login', async (req: Request, res: Response) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  const rate = checkLoginRateLimit(clientIp);
+  if (!rate.allowed) {
+    res.status(429).json({
+      success: false,
+      message: `พยายามเข้าสู่ระบบเกินจำนวนครั้งที่กำหนด กรุณารอ ${rate.retryAfterSec} วินาที`,
+    });
+    return;
+  }
+
+  const { username, password } = req.body || {};
+  if (!username || !password) {
+    res.status(400).json({
+      success: false,
+      message: 'กรุณากรอกชื่อผู้ใช้งานและรหัสผ่านให้ครบถ้วน',
+    });
+    return;
+  }
+
+  try {
+    const rows = await dbQuery<{
+      id: string;
+      username: string;
+      password: string;
+      name: string;
+      email: string;
+      role: UserRole;
+      department_id: string;
+      status: string;
+      provider_id: string | null;
+      position: string | null;
+      license_no: string | null;
+      created_at: number;
+    }>(
+      `SELECT id, username, password, name, email, role, department_id, status,
+              provider_id, position, license_no, created_at
+       FROM users WHERE LOWER(username) = LOWER(?)`,
+      [String(username).trim()]
+    );
+
+    if (rows.length === 0) {
+      res.status(401).json({
+        success: false,
+        message: 'ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง',
+      });
+      return;
+    }
+
+    const user = rows[0];
+
+    if (user.status === 'PENDING') {
+      res.status(403).json({
+        success: false,
+        message: 'บัญชีของท่านอยู่ระหว่างรอผู้ดูแลระบบ (ADMIN) อนุมัติสิทธิ์การเข้าใช้งาน',
+      });
+      return;
+    }
+
+    if (user.status === 'SUSPENDED') {
+      res.status(403).json({
+        success: false,
+        message: 'บัญชีนี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบงานพัสดุ',
+      });
+      return;
+    }
+
+    const validPassword = verifyPasswordHash(String(password), user.password);
+    if (!validPassword) {
+      await writeAuditLog({
+        userId: user.id,
+        userName: user.name,
+        action: 'SECURITY_ALERT',
+        details: `พยายามเข้าสู่ระบบไม่สำเร็จ (รหัสผ่านไม่ถูกต้อง) สำหรับผู้ใช้ @${user.username}`,
+      });
+      res.status(401).json({
+        success: false,
+        message: 'ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง',
+      });
+      return;
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashToken(rawToken);
+    const ttlHours = Number(process.env.SESSION_TTL_HOURS || 8);
+    const now = Date.now();
+    const expiresAt = now + ttlHours * 3600_000;
+
+    await dbExecute(
+      `INSERT INTO sessions (token_hash, user_id, expires_at, created_at, revoked_at, ip_address, user_agent)
+       VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+      [
+        tokenHash,
+        user.id,
+        expiresAt,
+        now,
+        clientIp.slice(0, 60),
+        String(req.headers['user-agent'] || '').slice(0, 250),
+      ]
+    );
+
+    await writeAuditLog({
+      userId: user.id,
+      userName: user.name,
+      action: 'LOGIN',
+      details: `เข้าสู่ระบบสำเร็จ (${user.role})`,
+    });
+
+    res.json({
+      success: true,
+      token: rawToken,
+      expiresAt,
+      user: {
+        id: user.id,
+        username: user.username,
+        name: user.name,
+        email: user.email || '',
+        role: user.role,
+        departmentId: user.department_id || '',
+        status: user.status,
+        providerId: user.provider_id,
+        position: user.position,
+        licenseNo: user.license_no,
+        createdAt: Number(user.created_at),
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      message: 'เกิดข้อผิดพลาดในการเข้าสู่ระบบ',
+    });
+  }
+});
+
+router.post('/auth/logout', requireAuth, async (req: Request, res: Response) => {
+  try {
+    if (req.user) {
+      await dbExecute(
+        `UPDATE sessions SET revoked_at = ? WHERE token_hash = ?`,
+        [Date.now(), req.user.tokenHash]
+      );
+      await writeAuditLog({
+        userId: req.user.id,
+        userName: req.user.name,
+        action: 'LOGOUT',
+        details: 'ออกจากระบบและยกเลิกเซสชันเรียบร้อย',
+      });
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, message: 'เกิดข้อผิดพลาดในการออกจากระบบ' });
+  }
+});
+
+router.get('/auth/me', requireAuth, async (req: Request, res: Response) => {
+  const userRows = await dbQuery(
+    `SELECT id, username, name, email, role, department_id, status,
+            provider_id, position, license_no, created_at
+     FROM users WHERE id = ?`,
+    [req.user!.id]
+  );
+  const u = userRows[0];
+  res.json({
+    success: true,
+    user: {
+      id: u.id,
+      username: u.username,
+      name: u.name,
+      email: u.email || '',
+      role: u.role,
+      departmentId: u.department_id || '',
+      status: u.status,
+      providerId: u.provider_id,
+      position: u.position,
+      licenseNo: u.license_no,
+      createdAt: Number(u.created_at),
+    },
+  });
+});
+
+router.post('/auth/verify-password', requireAuth, async (req: Request, res: Response) => {
+  const { password } = req.body || {};
+  if (!password) {
+    res.status(400).json({ success: false, message: 'กรุณากรอกรหัสผ่านเพื่อปลดล็อกหน้าจอ' });
+    return;
+  }
+  const rows = await dbQuery<{ password: string }>(
+    `SELECT password FROM users WHERE id = ?`,
+    [req.user!.id]
+  );
+  if (rows.length === 0 || !verifyPasswordHash(String(password), rows[0].password)) {
+    res.status(401).json({ success: false, message: 'รหัสผ่านไม่ถูกต้อง' });
+    return;
+  }
+  res.json({ success: true });
+});
+
+router.post('/auth/register', async (req: Request, res: Response) => {
+  const { username, password, name, email, departmentId, position, providerId, licenseNo } =
+    req.body || {};
+
+  if (!username || !password || !name || !departmentId) {
+    res.status(400).json({
+      success: false,
+      message: 'กรุณากรอกชื่อผู้ใช้ รหัสผ่าน ชื่อ-นามสกุล และหน่วยงานสังกัดให้ครบถ้วน',
+    });
+    return;
+  }
+
+  if (String(password).trim().length < 6) {
+    res.status(400).json({
+      success: false,
+      message: 'รหัสผ่านต้องมีความยาวอย่างน้อย 6 ตัวอักษร',
+    });
+    return;
+  }
+
+  try {
+    const existing = await dbQuery<{ id: string }>(
+      `SELECT id FROM users WHERE LOWER(username) = LOWER(?)`,
+      [String(username).trim()]
+    );
+    if (existing.length > 0) {
+      res.status(409).json({
+        success: false,
+        message: 'ชื่อผู้ใช้งาน (Username) นี้มีอยู่ในระบบแล้ว',
+      });
+      return;
+    }
+
+    const newId = `usr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const hashed = bcrypt.hashSync(String(password).trim(), 10);
+    const now = Date.now();
+
+    await dbExecute(
+      `INSERT INTO users (
+        id, username, password, name, email, role, department_id, status,
+        provider_id, position, license_no, approved_by, approved_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'USER', ?, 'PENDING', ?, ?, ?, NULL, NULL, ?, ?)`,
+      [
+        newId,
+        String(username).trim(),
+        hashed,
+        String(name).trim(),
+        email ? String(email).trim() : '',
+        String(departmentId),
+        providerId ? String(providerId).trim() : null,
+        position ? String(position).trim() : null,
+        licenseNo ? String(licenseNo).trim() : null,
+        now,
+        now,
+      ]
+    );
+
+    await writeAuditLog({
+      userId: newId,
+      userName: String(name).trim(),
+      action: 'REGISTER',
+      recordId: newId,
+      details: `ลงทะเบียนขอสิทธิ์เข้าใช้งานใหม่ (@${String(username).trim()}) สถานะ PENDING รอผู้ดูแลระบบอนุมัติ`,
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'ส่งคำขอสมัครสมาชิกเรียบร้อยแล้ว กรุณารอผู้ดูแลระบบ (ADMIN) อนุมัติสิทธิ์การเข้าใช้งาน',
+      userId: newId,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      message: 'เกิดข้อผิดพลาดในการสมัครสมาชิก',
+    });
+  }
+});
+
+// Public lookup of active departments for the registration form
+router.get('/auth/public-departments', async (_req: Request, res: Response) => {
+  const [depts, wgs] = await Promise.all([
+    dbQuery(`SELECT id, name, work_group_id FROM departments WHERE is_active = 1 ORDER BY id`),
+    dbQuery(`SELECT id, name, prefix FROM work_groups WHERE is_active = 1 ORDER BY id`),
+  ]);
+  res.json({
+    departments: depts.map((d) => ({
+      id: d.id,
+      name: d.name,
+      workGroupId: d.work_group_id,
+    })),
+    workGroups: wgs.map((w) => ({
+      id: w.id,
+      name: w.name,
+      prefix: w.prefix,
+    })),
+  });
+});
+
+// ============================================================================
+// 3. ระบบประมวลผล Dashboard ภาพรวม และ Executive Dashboard (/dashboard/*)
+//    - คำนวณยอดรวมในหน่วยสตางค์ (Cents) เพื่อป้องกันปัญหาทศนิยมคลาดเคลื่อน (Floating-Point Error)
+//    - แยกแยะรายการที่ไม่ระบุจำนวนเงิน (NULL) ออกจากรายการ 0.00 บาทอย่างชัดเจน
+// ============================================================================
+
+router.get('/dashboard/summary', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const allRecords = await fetchHydratedProcurements({
+      includeDeleted: false,
+      user: req.user,
+    });
+
+    const currentFy = getFiscalYear();
+    const yearsSet = new Set<number>([currentFy]);
+    for (const r of allRecords) {
+      yearsSet.add(r.fiscalYear);
+    }
+    const availableFiscalYears = Array.from(yearsSet).sort((a, b) => b - a);
+
+    const requestedFy = req.query.fiscalYear
+      ? Number(req.query.fiscalYear)
+      : currentFy;
+    const workGroupId = req.query.workGroupId ? String(req.query.workGroupId) : 'ALL';
+    const departmentId = req.query.departmentId ? String(req.query.departmentId) : 'ALL';
+
+    const filtered = allRecords.filter((r) => {
+      if (requestedFy && r.fiscalYear !== requestedFy) return false;
+      if (workGroupId !== 'ALL' && r.workGroupId !== workGroupId) return false;
+      if (departmentId !== 'ALL' && r.departmentId !== departmentId) return false;
+      return true;
+    });
+
+    const computeBucket = (items: ProcurementRecord[]) => {
+      let knownAmountCents = 0;
+      let unvaluedCount = 0;
+      let zeroAmountCount = 0;
+      let pendingConsiderationCount = 0;
+      let pendingReceivingCount = 0;
+      let receivedCount = 0;
+
+      for (const item of items) {
+        if (item.amount === null || item.amount === undefined) {
+          unvaluedCount += 1;
+        } else if (Number(item.amount) === 0) {
+          zeroAmountCount += 1;
+        } else {
+          knownAmountCents += Math.round(Number(item.amount) * 100);
+        }
+
+        const hasCons = Boolean(item.consideration?.considerationNumber);
+        const hasRecv = Boolean(item.receiving?.deliveryNoteNo);
+        if (hasRecv) receivedCount += 1;
+        else if (hasCons) pendingReceivingCount += 1;
+        else pendingConsiderationCount += 1;
+      }
+
+      return {
+        totalCount: items.length,
+        knownAmountTotal: (knownAmountCents / 100).toFixed(2),
+        unvaluedCount,
+        zeroAmountCount,
+        pendingConsiderationCount,
+        pendingReceivingCount,
+        receivedCount,
+      };
+    };
+
+    const poBucket = computeBucket(filtered.filter((r) => r.type === RecordType.PURCHASE));
+    const hoBucket = computeBucket(filtered.filter((r) => r.type === RecordType.HIRING));
+    const otherBucket = computeBucket(filtered.filter((r) => r.type === RecordType.OTHER));
+    const allBucket = computeBucket(filtered);
+
+    let committedCents = 0;
+    let receivedCents = 0;
+    let lockedCount = 0;
+
+    for (const item of filtered) {
+      if (item.isLocked) lockedCount += 1;
+      const amtCents =
+        item.amount !== null && item.amount !== undefined
+          ? Math.round(Number(item.amount) * 100)
+          : 0;
+      if (item.officialNumber || item.consideration?.considerationNumber) {
+        committedCents += amtCents;
+      }
+      if (item.receiving?.deliveryNoteNo) {
+        receivedCents += amtCents;
+      }
+    }
+
+    res.json({
+      fiscalYear: requestedFy,
+      availableFiscalYears,
+      byType: {
+        PURCHASE: poBucket,
+        HIRING: hoBucket,
+        OTHER: otherBucket,
+      },
+      totals: {
+        allCount: allBucket.totalCount,
+        ...allBucket,
+        committedAmountTotal: (committedCents / 100).toFixed(2),
+        receivedAmountTotal: (receivedCents / 100).toFixed(2),
+        lockedCount,
+      },
+      recentRecords: filtered.slice(0, 12),
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      message: 'เกิดข้อผิดพลาดในการดึงข้อมูลสรุป Dashboard',
+    });
+  }
+});
+
+router.get(
+  '/dashboard/executive',
+  requireAuth,
+  requireRole(['ADMIN', 'EXECUTIVE']),
+  async (req: Request, res: Response) => {
+    try {
+      const allRecords = await fetchHydratedProcurements({ includeDeleted: false });
+      const currentFy = getFiscalYear();
+      const fiscalYear = req.query.fiscalYear ? Number(req.query.fiscalYear) : currentFy;
+      const quarter = (req.query.quarter ? String(req.query.quarter) : 'ALL') as
+        | 'ALL'
+        | 'Q1'
+        | 'Q2'
+        | 'Q3'
+        | 'Q4';
+
+      const fyRecords = allRecords.filter((r) => r.fiscalYear === fiscalYear);
+      const scopedRecords =
+        quarter === 'ALL'
+          ? fyRecords
+          : fyRecords.filter((r) => getFiscalQuarter(r.requestDate) === quarter);
+
+      // Look up real allocated budget from app_settings
+      const settingRows = await dbQuery<{ setting_value: string }>(
+        `SELECT setting_value FROM app_settings WHERE setting_key = ?`,
+        [`allocated_budget_${fiscalYear}`]
+      );
+      const allocatedBudget =
+        settingRows.length > 0 && settingRows[0].setting_value
+          ? Number(settingRows[0].setting_value).toFixed(2)
+          : null;
+
+      let poCount = 0;
+      let poCents = 0;
+      let hoCount = 0;
+      let hoCents = 0;
+      let otherCount = 0;
+      let otherCents = 0;
+      let committedCents = 0;
+      let receivedCents = 0;
+      let unvaluedRecordsCount = 0;
+      let zeroAmountRecordsCount = 0;
+      let pendingConsiderationCount = 0;
+      let pendingReceivingCount = 0;
+
+      const highValueItems: ProcurementRecord[] = [];
+      const pendingItems: ProcurementRecord[] = [];
+
+      for (const r of scopedRecords) {
+        const cents =
+          r.amount !== null && r.amount !== undefined
+            ? Math.round(Number(r.amount) * 100)
+            : 0;
+
+        if (r.amount === null || r.amount === undefined) {
+          unvaluedRecordsCount += 1;
+        } else if (Number(r.amount) === 0) {
+          zeroAmountRecordsCount += 1;
+        }
+
+        if (r.type === RecordType.PURCHASE) {
+          poCount += 1;
+          poCents += cents;
+        } else if (r.type === RecordType.HIRING) {
+          hoCount += 1;
+          hoCents += cents;
+        } else {
+          otherCount += 1;
+          otherCents += cents;
+        }
+
+        if (r.officialNumber || r.consideration?.considerationNumber) {
+          committedCents += cents;
+        }
+        if (r.receiving?.deliveryNoteNo) {
+          receivedCents += cents;
+        }
+
+        if (!r.consideration?.considerationNumber) {
+          pendingConsiderationCount += 1;
+          pendingItems.push(r);
+        } else if (!r.receiving?.deliveryNoteNo) {
+          pendingReceivingCount += 1;
+          pendingItems.push(r);
+        }
+
+        if (r.amount !== null && Number(r.amount) >= 500_000) {
+          highValueItems.push(r);
+        }
+      }
+
+      const highValueCents = highValueItems.reduce(
+        (acc, item) => acc + Math.round(Number(item.amount || 0) * 100),
+        0
+      );
+
+      // Quarterly Matrix across full fiscalYear
+      const qDefs: Array<{
+        quarter: 'Q1' | 'Q2' | 'Q3' | 'Q4';
+        label: string;
+        months: string;
+      }> = [
+        { quarter: 'Q1', label: 'ไตรมาส 1', months: 'ต.ค. – ธ.ค.' },
+        { quarter: 'Q2', label: 'ไตรมาส 2', months: 'ม.ค. – มี.ค.' },
+        { quarter: 'Q3', label: 'ไตรมาส 3', months: 'เม.ย. – มิ.ย.' },
+        { quarter: 'Q4', label: 'ไตรมาส 4', months: 'ก.ค. – ก.ย.' },
+      ];
+
+      const quarterlyMatrix = qDefs.map((q) => {
+        const qItems = fyRecords.filter((r) => getFiscalQuarter(r.requestDate) === q.quarter);
+        let qPoCents = 0;
+        let qHoCents = 0;
+        let qTotalCents = 0;
+        let qRecvCents = 0;
+        let qUnvalued = 0;
+        let qCompleted = 0;
+
+        for (const item of qItems) {
+          if (item.amount === null || item.amount === undefined) {
+            qUnvalued += 1;
+          } else {
+            const c = Math.round(Number(item.amount) * 100);
+            qTotalCents += c;
+            if (item.type === RecordType.PURCHASE) qPoCents += c;
+            if (item.type === RecordType.HIRING) qHoCents += c;
+            if (item.receiving?.deliveryNoteNo) qRecvCents += c;
+          }
+          if (item.consideration?.considerationNumber && item.receiving?.deliveryNoteNo) {
+            qCompleted += 1;
+          }
+        }
+
+        return {
+          quarter: q.quarter,
+          label: q.label,
+          months: q.months,
+          count: qItems.length,
+          poAmount: (qPoCents / 100).toFixed(2),
+          hoAmount: (qHoCents / 100).toFixed(2),
+          totalAmount: (qTotalCents / 100).toFixed(2),
+          receivedAmount: (qRecvCents / 100).toFixed(2),
+          unvaluedCount: qUnvalued,
+          completedCount: qCompleted,
+        };
+      });
+
+      // Monthly Series (Oct to Sep)
+      const fiscalMonths = [
+        { m: 10, label: 'ต.ค.' },
+        { m: 11, label: 'พ.ย.' },
+        { m: 12, label: 'ธ.ค.' },
+        { m: 1, label: 'ม.ค.' },
+        { m: 2, label: 'ก.พ.' },
+        { m: 3, label: 'มี.ค.' },
+        { m: 4, label: 'เม.ย.' },
+        { m: 5, label: 'พ.ค.' },
+        { m: 6, label: 'มิ.ย.' },
+        { m: 7, label: 'ก.ค.' },
+        { m: 8, label: 'ส.ค.' },
+        { m: 9, label: 'ก.ย.' },
+      ];
+
+      const monthlySeries = fiscalMonths.map((fm) => {
+        const mItems = fyRecords.filter((r) => {
+          const parts = r.requestDate.split('-');
+          const m = parseInt(parts[1], 10);
+          return m === fm.m;
+        });
+        let mPo = 0;
+        let mHo = 0;
+        let mOther = 0;
+        for (const item of mItems) {
+          const val = item.amount ? Number(item.amount) : 0;
+          if (item.type === RecordType.PURCHASE) mPo += val;
+          else if (item.type === RecordType.HIRING) mHo += val;
+          else mOther += val;
+        }
+        return {
+          monthKey: String(fm.m).padStart(2, '0'),
+          monthLabel: fm.label,
+          poAmount: Number(mPo.toFixed(2)),
+          hoAmount: Number(mHo.toFixed(2)),
+          otherAmount: Number(mOther.toFixed(2)),
+          totalCount: mItems.length,
+        };
+      });
+
+      // Top Categories
+      const catMap = new Map<
+        string,
+        { category: string; count: number; totalCents: number; unvaluedCount: number }
+      >();
+      for (const item of scopedRecords) {
+        const key = item.category || 'ไม่ระบุหมวดพัสดุ';
+        const entry = catMap.get(key) || {
+          category: key,
+          count: 0,
+          totalCents: 0,
+          unvaluedCount: 0,
+        };
+        entry.count += 1;
+        if (item.amount === null || item.amount === undefined) {
+          entry.unvaluedCount += 1;
+        } else {
+          entry.totalCents += Math.round(Number(item.amount) * 100);
+        }
+        catMap.set(key, entry);
+      }
+
+      const topCategories = Array.from(catMap.values())
+        .map((c) => ({
+          category: c.category,
+          count: c.count,
+          totalAmount: Number((c.totalCents / 100).toFixed(2)),
+          unvaluedCount: c.unvaluedCount,
+        }))
+        .sort((a, b) => b.totalAmount - a.totalAmount || b.count - a.count)
+        .slice(0, 6);
+
+      // By WorkGroup
+      const wgs = await dbQuery(`SELECT id, name, prefix FROM work_groups ORDER BY id`);
+      const byWorkGroup = wgs.map((wg) => {
+        const wgItems = scopedRecords.filter((r) => r.workGroupId === wg.id);
+        let totalCents = 0;
+        let recvCents = 0;
+        let unvaluedCount = 0;
+        for (const item of wgItems) {
+          if (item.amount === null || item.amount === undefined) {
+            unvaluedCount += 1;
+          } else {
+            const c = Math.round(Number(item.amount) * 100);
+            totalCents += c;
+            if (item.receiving?.deliveryNoteNo) recvCents += c;
+          }
+        }
+        return {
+          workGroupId: wg.id,
+          workGroupName: wg.name,
+          prefix: wg.prefix || '',
+          count: wgItems.length,
+          totalAmount: Number((totalCents / 100).toFixed(2)),
+          receivedAmount: Number((recvCents / 100).toFixed(2)),
+          unvaluedCount,
+        };
+      });
+
+      res.json({
+        fiscalYear,
+        quarter,
+        allocatedBudget,
+        kpis: {
+          totalRecords: scopedRecords.length,
+          poCount,
+          poAmount: (poCents / 100).toFixed(2),
+          hoCount,
+          hoAmount: (hoCents / 100).toFixed(2),
+          otherCount,
+          otherAmount: (otherCents / 100).toFixed(2),
+          totalCommittedAmount: (committedCents / 100).toFixed(2),
+          totalReceivedAmount: (receivedCents / 100).toFixed(2),
+          unvaluedRecordsCount,
+          zeroAmountRecordsCount,
+          highValueCount: highValueItems.length,
+          highValueAmount: (highValueCents / 100).toFixed(2),
+          pendingConsiderationCount,
+          pendingReceivingCount,
+        },
+        quarterlyMatrix,
+        monthlySeries,
+        topCategories,
+        byWorkGroup,
+        highValueItems,
+        pendingItems: pendingItems.slice(0, 20),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการประมวลผล Dashboard ผู้บริหาร',
+      });
+    }
+  }
+);
+
+// ============================================================================
+// 4. ระบบจัดการทะเบียนคุมพัสดุหลัก (/procurements)
+//    - รองรับการค้นหา กรองตามปีงบประมาณ กลุ่มงาน ฝ่าย/งาน และสถานะ 3 ขั้นตอน
+//    - บันทึกรายการใหม่พร้อมออกเลขคำขอ (Master Sequence) และเลข PO/HO/OTHER อัตโนมัติภายใต้ Transaction
+// ============================================================================
+
+router.get('/procurements', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const onlyDeleted = req.query.onlyDeleted === 'true';
+    const includeDeleted = req.query.includeDeleted === 'true';
+
+    if ((onlyDeleted || includeDeleted) && req.user!.role !== 'ADMIN') {
+      res.status(403).json({
+        success: false,
+        message: 'เฉพาะผู้ดูแลระบบ (ADMIN) เท่านั้นที่สามารถเข้าถึงถังขยะข้อมูลได้',
+      });
+      return;
+    }
+
+    let records = await fetchHydratedProcurements({
+      onlyDeleted,
+      includeDeleted,
+      user: req.user,
+    });
+
+    const { type, fiscalYear, workGroupId, departmentId, state, search } = req.query;
+
+    if (type && type !== 'ALL') {
+      records = records.filter((r) => r.type === String(type));
+    }
+    if (fiscalYear && fiscalYear !== 'ALL') {
+      records = records.filter((r) => String(r.fiscalYear) === String(fiscalYear));
+    }
+    if (workGroupId && workGroupId !== 'ALL') {
+      records = records.filter((r) => r.workGroupId === String(workGroupId));
+    }
+    if (departmentId && departmentId !== 'ALL') {
+      records = records.filter((r) => r.departmentId === String(departmentId));
+    }
+    if (state && state !== 'ALL') {
+      if (state === 'HIGH_VALUE') {
+        records = records.filter((r) => r.amount !== null && Number(r.amount) >= 500_000);
+      } else if (state === 'UNVALUED') {
+        records = records.filter((r) => r.amount === null);
+      } else if (state === 'MY_ITEMS') {
+        records = records.filter((r) => r.createdBy === req.user!.id);
+      } else {
+        records = records.filter((r) => r.state === String(state));
+      }
+    }
+
+    if (search && String(search).trim()) {
+      const q = String(search).trim().toLowerCase();
+      records = records.filter(
+        (r) =>
+          r.requestId.toLowerCase().includes(q) ||
+          r.requestDate.toLowerCase().includes(q) ||
+          r.category.toLowerCase().includes(q) ||
+          r.company.toLowerCase().includes(q) ||
+          r.remarks.toLowerCase().includes(q) ||
+          (r.officialNumber && r.officialNumber.toLowerCase().includes(q)) ||
+          (r.consideration?.considerationNumber &&
+            r.consideration.considerationNumber.toLowerCase().includes(q)) ||
+          (r.receiving?.deliveryNoteNo &&
+            r.receiving.deliveryNoteNo.toLowerCase().includes(q)) ||
+          (r.createdByName && r.createdByName.toLowerCase().includes(q)) ||
+          (r.amount !== null && String(r.amount).includes(q))
+      );
+    }
+
+    res.json({
+      success: true,
+      total: records.length,
+      items: records,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      message: 'เกิดข้อผิดพลาดในการดึงข้อมูลทะเบียนคุมพัสดุ',
+    });
+  }
+});
+
+// Preview next numbers before saving (Read-only preview)
+router.post(
+  '/procurements/preview-numbers',
+  requireAuth,
+  requireRole(['ADMIN', 'USER']),
+  async (req: Request, res: Response) => {
+    try {
+      const { type, amount, requestDate, departmentId } = req.body || {};
+      const targetDeptId = departmentId || req.user!.departmentId;
+      const targetDate = requestDate || new Date().toISOString().split('T')[0];
+      const fy = getFiscalYear(targetDate);
+
+      const deptRows = await dbQuery<{ request_prefix: string; work_group_id: string }>(
+        `SELECT request_prefix, work_group_id FROM departments WHERE id = ?`,
+        [targetDeptId]
+      );
+      const reqPrefix = deptRows[0]?.request_prefix?.trim() || 'สพ.';
+      const formattedReqPrefix = reqPrefix.endsWith('/') ? reqPrefix : `${reqPrefix}/`;
+
+      const seqRows = await dbQuery<{ current_seq: number }>(
+        `SELECT current_seq FROM document_sequences
+         WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ?`,
+        [fy, formattedReqPrefix]
+      );
+      const nextMasterSeq = (seqRows[0]?.current_seq ?? 0) + 1;
+      const previewRequestId = formatMasterSequenceNumber(formattedReqPrefix, nextMasterSeq);
+
+      let previewOfficialNumber: string | null = null;
+      const parsedAmount =
+        amount === null || amount === undefined || amount === '' ? null : Number(amount);
+
+      if (shouldIssueOfficialNumber(parsedAmount, type)) {
+        const wgId = deptRows[0]?.work_group_id || 'default_wg';
+        const wgRows = await dbQuery<{ prefix: string }>(
+          `SELECT prefix FROM work_groups WHERE id = ?`,
+          [wgId]
+        );
+        const resolvedWgPrefix = resolveWorkGroupPrefix(
+          type || RecordType.PURCHASE,
+          wgRows[0]?.prefix
+        );
+        const offSeqRows = await dbQuery<{ current_seq: number }>(
+          `SELECT current_seq FROM document_sequences
+           WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
+          [
+            `OFFICIAL_${type || RecordType.PURCHASE}`,
+            fy,
+            `${wgId}:${resolvedWgPrefix}`,
+          ]
+        );
+        const nextOffSeq = (offSeqRows[0]?.current_seq ?? 0) + 1;
+        previewOfficialNumber = formatOfficialNumber(
+          type || RecordType.PURCHASE,
+          resolvedWgPrefix,
+          nextOffSeq,
+          fy
+        );
+      }
+
+      res.json({
+        success: true,
+        fiscalYear: fy,
+        previewRequestId,
+        previewOfficialNumber,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'ไม่สามารถคำนวณตัวอย่างเลขทะเบียนล่วงหน้าได้',
+      });
+    }
+  }
+);
+
+router.post(
+  '/procurements',
+  requireAuth,
+  requireRole(['ADMIN', 'USER']),
+  async (req: Request, res: Response) => {
+    const body = req.body || {};
+    const {
+      requestDate,
+      category,
+      itemCount,
+      amount,
+      company,
+      remarks,
+      type,
+      departmentId,
+      force,
+      considerationDate,
+      considerationNumber,
+      receiveDate,
+      deliveryNoteNo,
+    } = body;
+
+    if (!requestDate || !category || !type) {
+      res.status(400).json({
+        success: false,
+        message: 'กรุณาระบุวันที่คำขอ หมวดพัสดุ และประเภททะเบียนให้ครบถ้วน',
+      });
+      return;
+    }
+
+    // Parse nullable amount carefully: "" or null or undefined -> null; "0" or 0 -> 0.00
+    let normalizedAmount: number | null = null;
+    if (amount !== null && amount !== undefined && String(amount).trim() !== '') {
+      const parsed = Number(amount);
+      if (Number.isNaN(parsed) || parsed < 0) {
+        res.status(400).json({
+          success: false,
+          message: 'จำนวนเงินต้องเป็นตัวเลขตั้งแต่ 0 บาทขึ้นไป หรือเว้นว่างหากไม่ระบุจำนวนเงิน',
+        });
+        return;
+      }
+      normalizedAmount = Number(parsed.toFixed(2));
+    }
+
+    const targetDeptId = departmentId || req.user!.departmentId || 'dept_1';
+
+    try {
+      const result = await withTransaction(async (tx) => {
+        if (!force) {
+          const chrono = await checkBackdatedChronologyTx(tx, {
+            type,
+            amount: normalizedAmount,
+            requestDate,
+            departmentId: targetDeptId,
+          });
+          if (!chrono.valid) {
+            return {
+              isWarning: true,
+              message: chrono.message,
+            };
+          }
+        }
+
+        const finalRequestId = await generateMasterSequenceTx(tx, {
+          deptId: targetDeptId,
+          requestDate,
+        });
+
+        const finalOfficialNumber = await generateOfficialNumberTx(tx, {
+          type,
+          amount: normalizedAmount,
+          requestDate,
+          departmentId: targetDeptId,
+        });
+
+        const fy = getFiscalYear(requestDate);
+        const newId = `proc_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const now = Date.now();
+
+        await tx.execute(
+          `INSERT INTO procurements (
+            id, request_id, request_date, fiscal_year, category, item_count, amount,
+            company, remarks, official_number, type, department_id, created_by,
+            created_at, updated_at, is_deleted, is_locked
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+          [
+            newId,
+            finalRequestId,
+            requestDate,
+            fy,
+            String(category).trim(),
+            Number(itemCount || 1),
+            normalizedAmount === null ? null : normalizedAmount.toFixed(2),
+            company ? String(company).trim() : '',
+            remarks ? String(remarks).trim() : '',
+            finalOfficialNumber,
+            type,
+            targetDeptId,
+            req.user!.id,
+            now,
+            now,
+          ]
+        );
+
+        let issuedConsiderationNumber: string | null = null;
+        if (considerationDate && String(considerationDate).trim()) {
+          const prefix = extractMasterSequencePrefix(finalRequestId);
+          issuedConsiderationNumber =
+            considerationNumber && String(considerationNumber).trim()
+              ? String(considerationNumber).trim()
+              : await generateMasterSequenceTx(tx, {
+                  deptId: targetDeptId,
+                  explicitPrefix: prefix,
+                  requestDate,
+                });
+
+          await tx.execute(
+            `INSERT INTO considerations (
+              id, procurement_id, request_id, consideration_number, consideration_date,
+              created_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              `cons_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              newId,
+              finalRequestId,
+              issuedConsiderationNumber,
+              String(considerationDate).trim(),
+              req.user!.id,
+              now,
+              now,
+            ]
+          );
+        }
+
+        let issuedDeliveryNoteNo: string | null = null;
+        if (receiveDate && String(receiveDate).trim()) {
+          const prefix = extractMasterSequencePrefix(finalRequestId);
+          issuedDeliveryNoteNo =
+            deliveryNoteNo && String(deliveryNoteNo).trim()
+              ? String(deliveryNoteNo).trim()
+              : await generateMasterSequenceTx(tx, {
+                  deptId: targetDeptId,
+                  explicitPrefix: prefix,
+                  requestDate,
+                });
+
+          await tx.execute(
+            `INSERT INTO receivings (
+              id, procurement_id, request_id, delivery_note_no, receive_date,
+              created_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              `recv_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              newId,
+              finalRequestId,
+              issuedDeliveryNoteNo,
+              String(receiveDate).trim(),
+              req.user!.id,
+              now,
+              now,
+            ]
+          );
+        }
+
+        return {
+          isWarning: false,
+          id: newId,
+          requestId: finalRequestId,
+          officialNumber: finalOfficialNumber,
+          considerationNumber: issuedConsiderationNumber,
+          deliveryNoteNo: issuedDeliveryNoteNo,
+        };
+      });
+
+      if (result.isWarning) {
+        res.status(409).json({
+          success: false,
+          isWarning: true,
+          message: result.message,
+        });
+        return;
+      }
+
+      const amountLabel =
+        normalizedAmount === null
+          ? 'ไม่ระบุจำนวนเงิน'
+          : `${normalizedAmount.toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท`;
+
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'CREATE',
+        recordId: result.id,
+        requestId: result.requestId,
+        details: `สร้างทะเบียน ${type}: ${category} (${amountLabel}) เลขที่คำขอ ${result.requestId}${
+          result.officialNumber ? ` · เลขทะเบียน ${result.officialNumber}` : ''
+        }`,
+      });
+
+      res.status(201).json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการบันทึกรายการทะเบียน',
+      });
+    }
+  }
+);
+
+router.get('/procurements/:id', requireAuth, async (req: Request, res: Response) => {
+  const all = await fetchHydratedProcurements({
+    includeDeleted: req.user!.role === 'ADMIN',
+    user: req.user,
+  });
+  const record = all.find((r) => r.id === req.params.id);
+  if (!record) {
+    res.status(404).json({ success: false, message: 'ไม่พบรายการทะเบียนที่ระบุ' });
+    return;
+  }
+  res.json({ success: true, record });
+});
+
+router.patch(
+  '/procurements/:id',
+  requireAuth,
+  requireRole(['ADMIN', 'USER']),
+  async (req: Request, res: Response) => {
+    const recordId = req.params.id;
+    const body = req.body || {};
+
+    try {
+      const existingRows = await dbQuery(
+        `SELECT * FROM procurements WHERE id = ?`,
+        [recordId]
+      );
+      if (existingRows.length === 0) {
+        res.status(404).json({ success: false, message: 'ไม่พบรายการทะเบียนที่ต้องการแก้ไข' });
+        return;
+      }
+      const current = existingRows[0];
+
+      if (Boolean(current.is_locked) && req.user!.role !== 'ADMIN') {
+        res.status(403).json({
+          success: false,
+          message:
+            'รายการนี้ถูกล็อกข้อมูลเนื่องจากตรวจรับสมบูรณ์แล้ว ไม่อนุญาตให้แก้ไข ยกเว้นผู้ดูแลระบบ (ADMIN)',
+        });
+        return;
+      }
+
+      if (
+        req.user!.role !== 'ADMIN' &&
+        current.created_by !== req.user!.id &&
+        current.department_id !== req.user!.departmentId
+      ) {
+        res.status(403).json({
+          success: false,
+          message: 'คุณไม่มีสิทธิ์แก้ไขรายการของหน่วยงานอื่น',
+        });
+        return;
+      }
+
+      // Normalize nullable amount
+      let nextAmount: number | null =
+        current.amount === null || current.amount === undefined
+          ? null
+          : Number(current.amount);
+
+      if ('amount' in body) {
+        if (body.amount === null || body.amount === undefined || String(body.amount).trim() === '') {
+          nextAmount = null;
+        } else {
+          const parsed = Number(body.amount);
+          if (Number.isNaN(parsed) || parsed < 0) {
+            res.status(400).json({
+              success: false,
+              message: 'จำนวนเงินต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป หรือเว้นว่าง',
+            });
+            return;
+          }
+          nextAmount = Number(parsed.toFixed(2));
+        }
+      }
+
+      const nextRequestDate = body.requestDate ?? current.request_date;
+      const nextCategory = body.category !== undefined ? String(body.category).trim() : current.category;
+      const nextItemCount =
+        body.itemCount !== undefined ? Number(body.itemCount) : Number(current.item_count);
+      const nextCompany = body.company !== undefined ? String(body.company).trim() : current.company;
+      const nextRemarks = body.remarks !== undefined ? String(body.remarks).trim() : current.remarks;
+      const nextDeptId = body.departmentId || current.department_id;
+      const nextFy = getFiscalYear(nextRequestDate);
+
+      const changes: AuditFieldChange[] = [];
+      const oldAmount =
+        current.amount === null || current.amount === undefined
+          ? null
+          : Number(current.amount);
+
+      if (oldAmount !== nextAmount) {
+        changes.push({
+          field: 'amount',
+          label: 'จำนวนเงิน',
+          oldValue: oldAmount === null ? 'ไม่ระบุจำนวนเงิน' : oldAmount,
+          newValue: nextAmount === null ? 'ไม่ระบุจำนวนเงิน' : nextAmount,
+        });
+      }
+      if (current.category !== nextCategory) {
+        changes.push({
+          field: 'category',
+          label: 'หมวดพัสดุ',
+          oldValue: current.category,
+          newValue: nextCategory,
+        });
+      }
+      if (Number(current.item_count) !== nextItemCount) {
+        changes.push({
+          field: 'itemCount',
+          label: 'จำนวนรายการ',
+          oldValue: Number(current.item_count),
+          newValue: nextItemCount,
+        });
+      }
+      if ((current.company || '') !== (nextCompany || '')) {
+        changes.push({
+          field: 'company',
+          label: 'บริษัท/ผู้ขาย/ผู้รับจ้าง',
+          oldValue: current.company || '-',
+          newValue: nextCompany || '-',
+        });
+      }
+      if ((current.remarks || '') !== (nextRemarks || '')) {
+        changes.push({
+          field: 'remarks',
+          label: 'หมายเหตุ',
+          oldValue: current.remarks || '-',
+          newValue: nextRemarks || '-',
+        });
+      }
+      if (current.request_date !== nextRequestDate) {
+        changes.push({
+          field: 'requestDate',
+          label: 'วันที่คำขอ',
+          oldValue: current.request_date,
+          newValue: nextRequestDate,
+        });
+      }
+
+      const updatedOfficialNumber = await withTransaction(async (tx) => {
+        let finalOfficial: string | null = current.official_number || null;
+
+        // If record previously had no official number and now has amount >= 1, issue official number
+        if (!finalOfficial && shouldIssueOfficialNumber(nextAmount, current.type)) {
+          finalOfficial = await generateOfficialNumberTx(tx, {
+            type: current.type,
+            amount: nextAmount,
+            requestDate: nextRequestDate,
+            departmentId: nextDeptId,
+          });
+          changes.push({
+            field: 'officialNumber',
+            label: 'เลขที่สั่งซื้อ/สั่งจ้าง',
+            oldValue: '-',
+            newValue: finalOfficial,
+          });
+        }
+
+        await tx.execute(
+          `UPDATE procurements
+           SET request_date = ?, fiscal_year = ?, category = ?, item_count = ?,
+               amount = ?, company = ?, remarks = ?, official_number = ?,
+               department_id = ?, updated_at = ?
+           WHERE id = ?`,
+          [
+            nextRequestDate,
+            nextFy,
+            nextCategory,
+            nextItemCount,
+            nextAmount === null ? null : nextAmount.toFixed(2),
+            nextCompany,
+            nextRemarks,
+            finalOfficial,
+            nextDeptId,
+            Date.now(),
+            recordId,
+          ]
+        );
+
+        return finalOfficial;
+      });
+
+      if (changes.length > 0) {
+        await writeAuditLog({
+          userId: req.user!.id,
+          userName: req.user!.name,
+          action: 'UPDATE',
+          recordId,
+          requestId: current.request_id,
+          details: `แก้ไขข้อมูลทะเบียน (${changes.map((c) => c.label).join(', ')})`,
+          changes,
+        });
+      }
+
+      res.json({
+        success: true,
+        officialNumber: updatedOfficialNumber,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการบันทึกการแก้ไข',
+      });
+    }
+  }
+);
+
+router.post(
+  '/procurements/:id/lock',
+  requireAuth,
+  requireRole(['ADMIN', 'USER']),
+  async (req: Request, res: Response) => {
+    const recordId = req.params.id;
+    const { isLocked, reason } = req.body || {};
+
+    try {
+      const rows = await dbQuery(`SELECT * FROM procurements WHERE id = ?`, [recordId]);
+      if (rows.length === 0) {
+        res.status(404).json({ success: false, message: 'ไม่พบรายการทะเบียน' });
+        return;
+      }
+      const current = rows[0];
+      const targetLock = isLocked !== undefined ? Boolean(isLocked) : !Boolean(current.is_locked);
+
+      if (!targetLock && req.user!.role !== 'ADMIN') {
+        res.status(403).json({
+          success: false,
+          message: 'เฉพาะผู้ดูแลระบบ (ADMIN) เท่านั้นที่สามารถปลดล็อกเอกสารราชการได้',
+        });
+        return;
+      }
+
+      const cleanReason =
+        reason && String(reason).trim()
+          ? String(reason).trim()
+          : targetLock
+          ? 'ล็อกรายการหลังตรวจสอบความถูกต้อง'
+          : 'ปลดล็อกรายการโดยผู้ดูแลระบบเพื่อปรับปรุงข้อมูล';
+
+      const now = Date.now();
+      await dbExecute(
+        `UPDATE procurements
+         SET is_locked = ?, locked_at = ?, locked_by = ?, lock_reason = ?, updated_at = ?
+         WHERE id = ?`,
+        [
+          targetLock ? 1 : 0,
+          targetLock ? now : null,
+          targetLock ? req.user!.name : null,
+          cleanReason,
+          now,
+          recordId,
+        ]
+      );
+
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: targetLock ? 'LOCK' : 'UNLOCK',
+        recordId,
+        requestId: current.request_id,
+        details: `${targetLock ? 'ล็อกรายการ' : 'ปลดล็อกรายการ'}: ${cleanReason}`,
+      });
+
+      res.json({
+        success: true,
+        isLocked: targetLock,
+        message: targetLock ? 'ล็อกข้อมูลรายการเรียบร้อยแล้ว' : 'ปลดล็อกข้อมูลรายการเรียบร้อยแล้ว',
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการเปลี่ยนสถานะการล็อก',
+      });
+    }
+  }
+);
+
+router.delete(
+  '/procurements/:id',
+  requireAuth,
+  requireRole(['ADMIN', 'USER']),
+  async (req: Request, res: Response) => {
+    const recordId = req.params.id;
+    const reason =
+      (req.body && req.body.reason) ||
+      req.query.reason ||
+      'ย้ายรายการเข้าถังขยะโดยเจ้าหน้าที่';
+
+    try {
+      const rows = await dbQuery(`SELECT * FROM procurements WHERE id = ?`, [recordId]);
+      if (rows.length === 0) {
+        res.status(404).json({ success: false, message: 'ไม่พบรายการทะเบียน' });
+        return;
+      }
+      const current = rows[0];
+
+      if (Boolean(current.is_locked) && req.user!.role !== 'ADMIN') {
+        res.status(403).json({
+          success: false,
+          message: 'รายการนี้ถูกล็อกข้อมูล ไม่อนุญาตให้ลบ ยกเว้นผู้ดูแลระบบ (ADMIN)',
+        });
+        return;
+      }
+
+      if (
+        req.user!.role !== 'ADMIN' &&
+        current.created_by !== req.user!.id &&
+        current.department_id !== req.user!.departmentId
+      ) {
+        res.status(403).json({
+          success: false,
+          message: 'คุณไม่มีสิทธิ์ลบรายการของหน่วยงานอื่น',
+        });
+        return;
+      }
+
+      const now = Date.now();
+      await dbExecute(
+        `UPDATE procurements
+         SET is_deleted = 1, deleted_at = ?, deleted_by = ?, delete_reason = ?, updated_at = ?
+         WHERE id = ?`,
+        [now, req.user!.name, String(reason), now, recordId]
+      );
+
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'SOFT_DELETE',
+        recordId,
+        requestId: current.request_id,
+        details: `ย้ายรายการเข้าถังขยะ (Soft Delete) เหตุผล: ${String(reason)}`,
+      });
+
+      res.json({
+        success: true,
+        message: 'ย้ายรายการเข้าถังขยะกู้คืนข้อมูลเรียบร้อยแล้ว (เลขทะเบียนเดิมจะไม่ถูกนำกลับมาใช้ซ้ำ)',
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการลบรายการ',
+      });
+    }
+  }
+);
+
+router.post(
+  '/procurements/:id/restore',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const recordId = req.params.id;
+    try {
+      const rows = await dbQuery(`SELECT * FROM procurements WHERE id = ?`, [recordId]);
+      if (rows.length === 0) {
+        res.status(404).json({ success: false, message: 'ไม่พบรายการในถังขยะ' });
+        return;
+      }
+      const current = rows[0];
+
+      await dbExecute(
+        `UPDATE procurements
+         SET is_deleted = 0, deleted_at = NULL, deleted_by = NULL, delete_reason = NULL, updated_at = ?
+         WHERE id = ?`,
+        [Date.now(), recordId]
+      );
+
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'RESTORE',
+        recordId,
+        requestId: current.request_id,
+        details: `กู้คืนรายการทะเบียน ${current.request_id} จากถังขยะกลับสู่ระบบ`,
+      });
+
+      res.json({
+        success: true,
+        message: 'กู้คืนรายการกลับสู่ทะเบียนหลักเรียบร้อยแล้ว',
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการกู้คืนรายการ',
+      });
+    }
+  }
+);
+
+router.delete(
+  '/procurements/:id/permanent',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const recordId = req.params.id;
+    const { confirmRequestId, reason } = req.body || {};
+
+    try {
+      const rows = await dbQuery(`SELECT * FROM procurements WHERE id = ?`, [recordId]);
+      if (rows.length === 0) {
+        res.status(404).json({ success: false, message: 'ไม่พบรายการทะเบียน' });
+        return;
+      }
+      const current = rows[0];
+
+      if (!confirmRequestId || String(confirmRequestId).trim() !== current.request_id) {
+        res.status(400).json({
+          success: false,
+          message: `กรุณาพิมพ์เลขที่คำขอ "${current.request_id}" เพื่อยืนยันการลบถาวร`,
+        });
+        return;
+      }
+
+      // Check policy: by default protect records that already have official PO/HO number or receiving report
+      const recvRows = await dbQuery(
+        `SELECT id FROM receivings WHERE procurement_id = ?`,
+        [recordId]
+      );
+      if (recvRows.length > 0 || current.official_number) {
+        res.status(409).json({
+          success: false,
+          message:
+            'ไม่อนุญาตให้ลบถาวรข้อมูลทะเบียนที่ออกเลขสั่งซื้อ/สั่งจ้างหรือมีประวัติตรวจรับทางราชการแล้ว เพื่อรักษาเส้นทางตรวจสอบ (Audit Trail)',
+        });
+        return;
+      }
+
+      await withTransaction(async (tx) => {
+        await tx.execute(`DELETE FROM considerations WHERE procurement_id = ?`, [recordId]);
+        await tx.execute(`DELETE FROM receivings WHERE procurement_id = ?`, [recordId]);
+        await tx.execute(`DELETE FROM procurements WHERE id = ?`, [recordId]);
+      });
+
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'PERMANENT_DELETE',
+        recordId,
+        requestId: current.request_id,
+        details: `ลบรายการออกจากฐานข้อมูลอย่างถาวร เหตุผล: ${reason || 'ผู้ดูแลระบบยืนยันการลบถาวร'}`,
+      });
+
+      res.json({
+        success: true,
+        message: 'ลบรายการอย่างถาวรเรียบร้อยแล้ว',
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการลบถาวร',
+      });
+    }
+  }
+);
+
+router.get('/procurements/:id/history', requireAuth, async (req: Request, res: Response) => {
+  const logs = await dbQuery(
+    `SELECT * FROM audit_logs WHERE record_id = ? ORDER BY timestamp DESC`,
+    [req.params.id]
+  );
+  res.json({
+    success: true,
+    history: logs.map((l) => ({
+      id: l.id,
+      timestamp: Number(l.timestamp),
+      userId: l.user_id,
+      userName: l.user_name,
+      action: l.action,
+      recordId: l.record_id,
+      requestId: l.request_id,
+      details: l.details,
+      changes: l.changes ? JSON.parse(l.changes) : [],
+    })),
+  });
+});
+
+// ============================================================================
+// 5. ระบบบันทึกเอกสารเชื่อมโยง 3 ขั้นตอน:
+//    - ขั้นตอนที่ 2: รายงานขอซื้อ/ขอจ้าง (ผลพิจารณา -> /procurements/:id/consideration)
+//    - ขั้นตอนที่ 3: การตรวจรับพัสดุ/ใบส่งของ (ตรวจรับ -> /procurements/:id/receiving)
+//    * หากไม่ได้กรอกเลขที่เอกสารมาเอง ระบบจะรันเลขต่อท้ายในชุด Unified Master Sequence อัตโนมัติ
+// ============================================================================
+
+router.put(
+  '/procurements/:id/consideration',
+  requireAuth,
+  requireRole(['ADMIN', 'USER']),
+  async (req: Request, res: Response) => {
+    const procurementId = req.params.id;
+    const { considerationNumber, considerationDate } = req.body || {};
+
+    if (!considerationDate || !String(considerationDate).trim()) {
+      res.status(400).json({
+        success: false,
+        message: 'กรุณาระบุวันที่รายงานขอซื้อ/ขอจ้าง (วันที่พิจารณา)',
+      });
+      return;
+    }
+
+    try {
+      const procRows = await dbQuery(`SELECT * FROM procurements WHERE id = ?`, [
+        procurementId,
+      ]);
+      if (procRows.length === 0) {
+        res.status(404).json({ success: false, message: 'ไม่พบรายการทะเบียนหลัก' });
+        return;
+      }
+      const proc = procRows[0];
+
+      if (Boolean(proc.is_locked) && req.user!.role !== 'ADMIN') {
+        res.status(403).json({
+          success: false,
+          message: 'รายการนี้ถูกล็อกข้อมูล ไม่อนุญาตให้แก้ไขผลพิจารณา',
+        });
+        return;
+      }
+
+      if (String(considerationDate) < String(proc.request_date)) {
+        res.status(400).json({
+          success: false,
+          message: `วันที่พิจารณา (${considerationDate}) ต้องไม่ย้อนหลังกว่าวันที่คำขอ (${proc.request_date})`,
+        });
+        return;
+      }
+
+      const result = await withTransaction(async (tx) => {
+        const existing = await tx.query(
+          `SELECT * FROM considerations WHERE procurement_id = ?`,
+          [procurementId]
+        );
+
+        let finalNumber = considerationNumber ? String(considerationNumber).trim() : '';
+        if (!finalNumber) {
+          if (existing.length > 0 && existing[0].consideration_number) {
+            finalNumber = existing[0].consideration_number;
+          } else {
+            const prefix = extractMasterSequencePrefix(proc.request_id);
+            finalNumber = await generateMasterSequenceTx(tx, {
+              deptId: proc.department_id,
+              explicitPrefix: prefix,
+              requestDate: proc.request_date,
+            });
+          }
+        }
+
+        const now = Date.now();
+        if (existing.length > 0) {
+          await tx.execute(
+            `UPDATE considerations
+             SET consideration_number = ?, consideration_date = ?, updated_at = ?
+             WHERE procurement_id = ?`,
+            [finalNumber, String(considerationDate).trim(), now, procurementId]
+          );
+        } else {
+          await tx.execute(
+            `INSERT INTO considerations (
+              id, procurement_id, request_id, consideration_number, consideration_date,
+              created_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              `cons_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              procurementId,
+              proc.request_id,
+              finalNumber,
+              String(considerationDate).trim(),
+              req.user!.id,
+              now,
+              now,
+            ]
+          );
+        }
+
+        return {
+          considerationNumber: finalNumber,
+          considerationDate: String(considerationDate).trim(),
+          oldNumber: existing[0]?.consideration_number || null,
+          oldDate: existing[0]?.consideration_date || null,
+        };
+      });
+
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'UPDATE',
+        recordId: procurementId,
+        requestId: proc.request_id,
+        details: `บันทึกผลพิจารณา/รายงานขอ เลขที่ ${result.considerationNumber} ลงวันที่ ${result.considerationDate}`,
+        changes: [
+          {
+            field: 'considerationNumber',
+            label: 'เลขที่รายงานขอ/พิจารณา',
+            oldValue: result.oldNumber || '-',
+            newValue: result.considerationNumber,
+          },
+          {
+            field: 'considerationDate',
+            label: 'วันที่รายงานขอ/พิจารณา',
+            oldValue: result.oldDate || '-',
+            newValue: result.considerationDate,
+          },
+        ],
+      });
+
+      res.json({
+        success: true,
+        considerationNumber: result.considerationNumber,
+        considerationDate: result.considerationDate,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการบันทึกข้อมูลผลพิจารณา',
+      });
+    }
+  }
+);
+
+router.put(
+  '/procurements/:id/receiving',
+  requireAuth,
+  requireRole(['ADMIN', 'USER']),
+  async (req: Request, res: Response) => {
+    const procurementId = req.params.id;
+    const { deliveryNoteNo, receiveDate } = req.body || {};
+
+    if (!receiveDate || !String(receiveDate).trim()) {
+      res.status(400).json({
+        success: false,
+        message: 'กรุณาระบุวันที่ตรวจรับพัสดุ',
+      });
+      return;
+    }
+
+    try {
+      const procRows = await dbQuery(`SELECT * FROM procurements WHERE id = ?`, [
+        procurementId,
+      ]);
+      if (procRows.length === 0) {
+        res.status(404).json({ success: false, message: 'ไม่พบรายการทะเบียนหลัก' });
+        return;
+      }
+      const proc = procRows[0];
+
+      if (Boolean(proc.is_locked) && req.user!.role !== 'ADMIN') {
+        res.status(403).json({
+          success: false,
+          message: 'รายการนี้ถูกล็อกข้อมูล ไม่อนุญาตให้แก้ไขข้อมูลการตรวจรับ',
+        });
+        return;
+      }
+
+      if (String(receiveDate) < String(proc.request_date)) {
+        res.status(400).json({
+          success: false,
+          message: `วันที่ตรวจรับ (${receiveDate}) ต้องไม่ย้อนหลังกว่าวันที่คำขอ (${proc.request_date})`,
+        });
+        return;
+      }
+
+      const result = await withTransaction(async (tx) => {
+        const existing = await tx.query(
+          `SELECT * FROM receivings WHERE procurement_id = ?`,
+          [procurementId]
+        );
+
+        let finalNumber = deliveryNoteNo ? String(deliveryNoteNo).trim() : '';
+        if (!finalNumber) {
+          if (existing.length > 0 && existing[0].delivery_note_no) {
+            finalNumber = existing[0].delivery_note_no;
+          } else {
+            const prefix = extractMasterSequencePrefix(proc.request_id);
+            finalNumber = await generateMasterSequenceTx(tx, {
+              deptId: proc.department_id,
+              explicitPrefix: prefix,
+              requestDate: proc.request_date,
+            });
+          }
+        }
+
+        const now = Date.now();
+        if (existing.length > 0) {
+          await tx.execute(
+            `UPDATE receivings
+             SET delivery_note_no = ?, receive_date = ?, updated_at = ?
+             WHERE procurement_id = ?`,
+            [finalNumber, String(receiveDate).trim(), now, procurementId]
+          );
+        } else {
+          await tx.execute(
+            `INSERT INTO receivings (
+              id, procurement_id, request_id, delivery_note_no, receive_date,
+              created_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              `recv_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              procurementId,
+              proc.request_id,
+              finalNumber,
+              String(receiveDate).trim(),
+              req.user!.id,
+              now,
+              now,
+            ]
+          );
+        }
+
+        return {
+          deliveryNoteNo: finalNumber,
+          receiveDate: String(receiveDate).trim(),
+          oldNumber: existing[0]?.delivery_note_no || null,
+          oldDate: existing[0]?.receive_date || null,
+        };
+      });
+
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'UPDATE',
+        recordId: procurementId,
+        requestId: proc.request_id,
+        details: `บันทึกผลตรวจรับพัสดุ เลขที่ ${result.deliveryNoteNo} ลงวันที่ ${result.receiveDate}`,
+        changes: [
+          {
+            field: 'deliveryNoteNo',
+            label: 'เลขที่ผลพิจารณา/ตรวจรับ',
+            oldValue: result.oldNumber || '-',
+            newValue: result.deliveryNoteNo,
+          },
+          {
+            field: 'receiveDate',
+            label: 'วันที่ตรวจรับพัสดุ',
+            oldValue: result.oldDate || '-',
+            newValue: result.receiveDate,
+          },
+        ],
+      });
+
+      res.json({
+        success: true,
+        deliveryNoteNo: result.deliveryNoteNo,
+        receiveDate: result.receiveDate,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการบันทึกข้อมูลการตรวจรับ',
+      });
+    }
+  }
+);
+
+// ============================================================================
+// 6. ระบบจัดการข้อมูลหลัก (Master Data Endpoints: กลุ่มงาน, ฝ่าย/งาน, หมวดพัสดุ)
+//    - ป้องกันการลบข้อมูลหลักที่มีรายการทะเบียนอ้างอิงอยู่แล้ว (Reference Integrity Guard)
+// ============================================================================
+
+router.get('/work-groups', requireAuth, async (_req: Request, res: Response) => {
+  const [wgs, depts] = await Promise.all([
+    dbQuery(`SELECT * FROM work_groups ORDER BY id`),
+    dbQuery(`SELECT work_group_id, COUNT(*) AS cnt FROM departments GROUP BY work_group_id`),
+  ]);
+  const refMap = new Map<string, number>();
+  for (const d of depts) refMap.set(d.work_group_id, Number(d.cnt));
+
+  res.json(
+    wgs.map((w) => ({
+      id: w.id,
+      name: w.name,
+      prefix: w.prefix || '',
+      isActive: Boolean(w.is_active),
+      referenceCount: refMap.get(w.id) || 0,
+    }))
+  );
+});
+
+router.post(
+  '/work-groups',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { id, name, prefix, isActive } = req.body || {};
+    if (!name || !String(name).trim()) {
+      res.status(400).json({ success: false, message: 'กรุณาระบุชื่อกลุ่มงาน' });
+      return;
+    }
+    const newId = id || `wg_${Date.now()}`;
+    const now = Date.now();
+    await dbExecute(
+      `INSERT INTO work_groups (id, name, prefix, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        newId,
+        String(name).trim(),
+        prefix ? String(prefix).trim() : '',
+        isActive !== false ? 1 : 0,
+        now,
+        now,
+      ]
+    );
+    await writeAuditLog({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      action: 'MASTER_DATA_UPDATE',
+      recordId: newId,
+      details: `เพิ่มกลุ่มงานใหม่: ${String(name).trim()} (Prefix: ${prefix || '-'})`,
+    });
+    res.status(201).json({ success: true, id: newId });
+  }
+);
+
+router.patch(
+  '/work-groups/:id',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { name, prefix, isActive } = req.body || {};
+    const updates: string[] = [];
+    const params: any[] = [];
+    if (name !== undefined) {
+      updates.push('name = ?');
+      params.push(String(name).trim());
+    }
+    if (prefix !== undefined) {
+      updates.push('prefix = ?');
+      params.push(String(prefix).trim());
+    }
+    if (isActive !== undefined) {
+      updates.push('is_active = ?');
+      params.push(isActive ? 1 : 0);
+    }
+    updates.push('updated_at = ?');
+    params.push(Date.now());
+    params.push(req.params.id);
+
+    await dbExecute(
+      `UPDATE work_groups SET ${updates.join(', ')} WHERE id = ?`,
+      params
+    );
+    await writeAuditLog({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      action: 'MASTER_DATA_UPDATE',
+      recordId: req.params.id,
+      details: `แก้ไขข้อมูลกลุ่มงาน (${req.params.id})`,
+    });
+    res.json({ success: true });
+  }
+);
+
+router.delete(
+  '/work-groups/:id',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const refs = await dbQuery<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM departments WHERE work_group_id = ?`,
+      [req.params.id]
+    );
+    if ((refs[0]?.cnt ?? 0) > 0) {
+      res.status(409).json({
+        success: false,
+        message: `ห้ามลบกลุ่มงานที่มีฝ่าย/งานสังกัดอยู่ (${refs[0].cnt} ฝ่าย) กรุณาใช้การปิดใช้งาน (Inactive) แทน`,
+      });
+      return;
+    }
+    await dbExecute(`DELETE FROM work_groups WHERE id = ?`, [req.params.id]);
+    res.json({ success: true });
+  }
+);
+
+router.get('/departments', requireAuth, async (_req: Request, res: Response) => {
+  const [depts, procRefs, userRefs] = await Promise.all([
+    dbQuery(`SELECT * FROM departments ORDER BY id`),
+    dbQuery(`SELECT department_id, COUNT(*) AS cnt FROM procurements GROUP BY department_id`),
+    dbQuery(`SELECT department_id, COUNT(*) AS cnt FROM users GROUP BY department_id`),
+  ]);
+
+  const refMap = new Map<string, number>();
+  for (const r of procRefs) {
+    refMap.set(r.department_id, (refMap.get(r.department_id) || 0) + Number(r.cnt));
+  }
+  for (const u of userRefs) {
+    refMap.set(u.department_id, (refMap.get(u.department_id) || 0) + Number(u.cnt));
+  }
+
+  res.json(
+    depts.map((d) => ({
+      id: d.id,
+      name: d.name,
+      prefix: d.prefix || '',
+      requestPrefix: d.request_prefix || '',
+      workGroupId: d.work_group_id || '',
+      isActive: Boolean(d.is_active),
+      referenceCount: refMap.get(d.id) || 0,
+    }))
+  );
+});
+
+router.post(
+  '/departments',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { id, name, prefix, requestPrefix, workGroupId, isActive } = req.body || {};
+    if (!name || !workGroupId) {
+      res.status(400).json({
+        success: false,
+        message: 'กรุณาระบุชื่อฝ่าย/งาน และกลุ่มงานต้นสังกัด',
+      });
+      return;
+    }
+    const newId = id || `dept_${Date.now()}`;
+    const now = Date.now();
+    await dbExecute(
+      `INSERT INTO departments (id, name, prefix, request_prefix, work_group_id, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        newId,
+        String(name).trim(),
+        prefix ? String(prefix).trim() : '',
+        requestPrefix ? String(requestPrefix).trim() : 'สพ.',
+        String(workGroupId),
+        isActive !== false ? 1 : 0,
+        now,
+        now,
+      ]
+    );
+    await writeAuditLog({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      action: 'MASTER_DATA_UPDATE',
+      recordId: newId,
+      details: `เพิ่มฝ่าย/งานใหม่: ${String(name).trim()} (คำนำหน้าเลขคำขอ: ${requestPrefix || 'สพ.'})`,
+    });
+    res.status(201).json({ success: true, id: newId });
+  }
+);
+
+router.patch(
+  '/departments/:id',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { name, prefix, requestPrefix, workGroupId, isActive } = req.body || {};
+    const updates: string[] = [];
+    const params: any[] = [];
+    if (name !== undefined) {
+      updates.push('name = ?');
+      params.push(String(name).trim());
+    }
+    if (prefix !== undefined) {
+      updates.push('prefix = ?');
+      params.push(String(prefix).trim());
+    }
+    if (requestPrefix !== undefined) {
+      updates.push('request_prefix = ?');
+      params.push(String(requestPrefix).trim());
+    }
+    if (workGroupId !== undefined) {
+      updates.push('work_group_id = ?');
+      params.push(String(workGroupId));
+    }
+    if (isActive !== undefined) {
+      updates.push('is_active = ?');
+      params.push(isActive ? 1 : 0);
+    }
+    updates.push('updated_at = ?');
+    params.push(Date.now());
+    params.push(req.params.id);
+
+    await dbExecute(`UPDATE departments SET ${updates.join(', ')} WHERE id = ?`, params);
+    await writeAuditLog({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      action: 'MASTER_DATA_UPDATE',
+      recordId: req.params.id,
+      details: `แก้ไขข้อมูลฝ่าย/งาน (${req.params.id})`,
+    });
+    res.json({ success: true });
+  }
+);
+
+router.delete(
+  '/departments/:id',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const [procRefs, userRefs, catRefs] = await Promise.all([
+      dbQuery<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM procurements WHERE department_id = ?`,
+        [req.params.id]
+      ),
+      dbQuery<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM users WHERE department_id = ?`,
+        [req.params.id]
+      ),
+      dbQuery<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM procurement_categories WHERE department_id = ?`,
+        [req.params.id]
+      ),
+    ]);
+    const totalRefs =
+      Number(procRefs[0]?.cnt || 0) +
+      Number(userRefs[0]?.cnt || 0) +
+      Number(catRefs[0]?.cnt || 0);
+    if (totalRefs > 0) {
+      res.status(409).json({
+        success: false,
+        message: `ห้ามลบฝ่าย/งานที่ถูกอ้างอิงอยู่ (${totalRefs} รายการ) กรุณาใช้การปิดใช้งานแทน`,
+      });
+      return;
+    }
+    await dbExecute(`DELETE FROM departments WHERE id = ?`, [req.params.id]);
+    res.json({ success: true });
+  }
+);
+
+router.get('/categories', requireAuth, async (_req: Request, res: Response) => {
+  const [cats, procRefs] = await Promise.all([
+    dbQuery(`SELECT * FROM procurement_categories ORDER BY id`),
+    dbQuery(`SELECT category, COUNT(*) AS cnt FROM procurements GROUP BY category`),
+  ]);
+  const refMap = new Map<string, number>();
+  for (const r of procRefs) refMap.set(r.category, Number(r.cnt));
+
+  res.json(
+    cats.map((c) => ({
+      id: c.id,
+      name: c.name,
+      departmentId: c.department_id || '',
+      isActive: Boolean(c.is_active),
+      referenceCount: refMap.get(c.name) || 0,
+    }))
+  );
+});
+
+router.post(
+  '/categories',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { id, name, departmentId, isActive } = req.body || {};
+    if (!name || !String(name).trim()) {
+      res.status(400).json({ success: false, message: 'กรุณาระบุชื่อหมวดพัสดุ' });
+      return;
+    }
+    const newId = id || `cat_${Date.now()}`;
+    const now = Date.now();
+    await dbExecute(
+      `INSERT INTO procurement_categories (id, name, department_id, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        newId,
+        String(name).trim(),
+        departmentId || 'dept_1',
+        isActive !== false ? 1 : 0,
+        now,
+        now,
+      ]
+    );
+    await writeAuditLog({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      action: 'MASTER_DATA_UPDATE',
+      recordId: newId,
+      details: `เพิ่มหมวดพัสดุใหม่: ${String(name).trim()}`,
+    });
+    res.status(201).json({ success: true, id: newId });
+  }
+);
+
+router.patch(
+  '/categories/:id',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { name, departmentId, isActive } = req.body || {};
+    const updates: string[] = [];
+    const params: any[] = [];
+    if (name !== undefined) {
+      updates.push('name = ?');
+      params.push(String(name).trim());
+    }
+    if (departmentId !== undefined) {
+      updates.push('department_id = ?');
+      params.push(String(departmentId));
+    }
+    if (isActive !== undefined) {
+      updates.push('is_active = ?');
+      params.push(isActive ? 1 : 0);
+    }
+    updates.push('updated_at = ?');
+    params.push(Date.now());
+    params.push(req.params.id);
+
+    await dbExecute(
+      `UPDATE procurement_categories SET ${updates.join(', ')} WHERE id = ?`,
+      params
+    );
+    res.json({ success: true });
+  }
+);
+
+router.delete(
+  '/categories/:id',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const catRows = await dbQuery<{ name: string }>(
+      `SELECT name FROM procurement_categories WHERE id = ?`,
+      [req.params.id]
+    );
+    if (catRows.length === 0) {
+      res.status(404).json({ success: false, message: 'ไม่พบหมวดพัสดุ' });
+      return;
+    }
+    const refs = await dbQuery<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM procurements WHERE category = ?`,
+      [catRows[0].name]
+    );
+    if ((refs[0]?.cnt ?? 0) > 0) {
+      // Soft-deactivate instead of hard delete when referenced
+      await dbExecute(
+        `UPDATE procurement_categories SET is_active = 0, updated_at = ? WHERE id = ?`,
+        [Date.now(), req.params.id]
+      );
+      res.json({
+        success: true,
+        deactivatedOnly: true,
+        message: `หมวดพัสดุถูกอ้างอิงในทะเบียน ${refs[0].cnt} รายการ ระบบจึงปรับสถานะเป็นปิดใช้งาน (Inactive) แทนการลบ`,
+      });
+      return;
+    }
+    await dbExecute(`DELETE FROM procurement_categories WHERE id = ?`, [req.params.id]);
+    res.json({ success: true });
+  }
+);
+
+// ============================================================================
+// 7. ระบบจัดการบัญชีผู้ใช้งานและการอนุมัติสมาชิกใหม่ (ADMIN Only)
+//    - มีระบบป้องกันการถอดสิทธิ์หรือระงับบัญชี ADMIN คนสุดท้ายของโรงพยาบาล (Last Admin Guard)
+// ============================================================================
+
+router.get(
+  '/users',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (_req: Request, res: Response) => {
+    const users = await dbQuery(
+      `SELECT id, username, name, email, role, department_id, status,
+              provider_id, position, license_no, approved_by, approved_at, created_at, updated_at
+       FROM users ORDER BY created_at DESC`
+    );
+    res.json(
+      users.map((u) => ({
+        id: u.id,
+        username: u.username,
+        name: u.name,
+        email: u.email || '',
+        role: u.role,
+        departmentId: u.department_id || '',
+        status: u.status,
+        providerId: u.provider_id,
+        position: u.position,
+        licenseNo: u.license_no,
+        approvedBy: u.approved_by,
+        approvedAt: u.approved_at ? Number(u.approved_at) : null,
+        createdAt: Number(u.created_at),
+        updatedAt: Number(u.updated_at || u.created_at),
+      }))
+    );
+  }
+);
+
+router.post(
+  '/users',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { username, password, name, email, role, departmentId, status, position, providerId, licenseNo } =
+      req.body || {};
+
+    if (!username || !password || !name) {
+      res.status(400).json({
+        success: false,
+        message: 'กรุณาระบุ Username, รหัสผ่าน และชื่อ-นามสกุล',
+      });
+      return;
+    }
+
+    const existing = await dbQuery(`SELECT id FROM users WHERE LOWER(username) = LOWER(?)`, [
+      String(username).trim(),
+    ]);
+    if (existing.length > 0) {
+      res.status(409).json({
+        success: false,
+        message: 'Username นี้มีอยู่ในระบบแล้ว',
+      });
+      return;
+    }
+
+    const newId = `usr_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    const now = Date.now();
+    const hashed = bcrypt.hashSync(String(password).trim(), 10);
+
+    await dbExecute(
+      `INSERT INTO users (
+        id, username, password, name, email, role, department_id, status,
+        provider_id, position, license_no, approved_by, approved_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        newId,
+        String(username).trim(),
+        hashed,
+        String(name).trim(),
+        email ? String(email).trim() : '',
+        role || 'USER',
+        departmentId || 'dept_1',
+        status || 'ACTIVE',
+        providerId || null,
+        position || null,
+        licenseNo || null,
+        req.user!.id,
+        now,
+        now,
+        now,
+      ]
+    );
+
+    await writeAuditLog({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      action: 'USER_UPDATE',
+      recordId: newId,
+      details: `สร้างบัญชีผู้ใช้งานใหม่: ${name} (@${username}, สิทธิ์ ${role || 'USER'})`,
+    });
+
+    res.status(201).json({ success: true, id: newId });
+  }
+);
+
+router.patch(
+  '/users/:id',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const targetId = req.params.id;
+    const { name, email, role, departmentId, status, newPassword, position, providerId, licenseNo } =
+      req.body || {};
+
+    const targetRows = await dbQuery(`SELECT * FROM users WHERE id = ?`, [targetId]);
+    if (targetRows.length === 0) {
+      res.status(404).json({ success: false, message: 'ไม่พบบัญชีผู้ใช้งาน' });
+      return;
+    }
+    const targetUser = targetRows[0];
+
+    // Guard against removing or suspending the last active ADMIN
+    if (
+      targetUser.role === 'ADMIN' &&
+      targetUser.status === 'ACTIVE' &&
+      ((role && role !== 'ADMIN') || (status && status !== 'ACTIVE'))
+    ) {
+      const activeAdmins = await dbQuery<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND status = 'ACTIVE'`
+      );
+      if ((activeAdmins[0]?.cnt ?? 0) <= 1) {
+        res.status(409).json({
+          success: false,
+          message:
+            'ไม่อนุญาตให้ถอดสิทธิ์หรือระงับผู้ดูแลระบบ (ADMIN) คนสุดท้ายของระบบ',
+        });
+        return;
+      }
+    }
+
+    const updates: string[] = [];
+    const params: any[] = [];
+    const changes: AuditFieldChange[] = [];
+
+    if (name !== undefined && name !== targetUser.name) {
+      updates.push('name = ?');
+      params.push(String(name).trim());
+      changes.push({ field: 'name', label: 'ชื่อ-สกุล', oldValue: targetUser.name, newValue: name });
+    }
+    if (email !== undefined && email !== targetUser.email) {
+      updates.push('email = ?');
+      params.push(String(email).trim());
+    }
+    if (role !== undefined && role !== targetUser.role) {
+      updates.push('role = ?');
+      params.push(role);
+      changes.push({ field: 'role', label: 'บทบาท', oldValue: targetUser.role, newValue: role });
+    }
+    if (departmentId !== undefined && departmentId !== targetUser.department_id) {
+      updates.push('department_id = ?');
+      params.push(departmentId);
+      changes.push({
+        field: 'departmentId',
+        label: 'หน่วยงาน',
+        oldValue: targetUser.department_id,
+        newValue: departmentId,
+      });
+    }
+    if (status !== undefined && status !== targetUser.status) {
+      updates.push('status = ?');
+      params.push(status);
+      changes.push({ field: 'status', label: 'สถานะ', oldValue: targetUser.status, newValue: status });
+      if (status === 'SUSPENDED') {
+        await dbExecute(`UPDATE sessions SET revoked_at = ? WHERE user_id = ?`, [
+          Date.now(),
+          targetId,
+        ]);
+      }
+    }
+    if (position !== undefined) {
+      updates.push('position = ?');
+      params.push(position);
+    }
+    if (providerId !== undefined) {
+      updates.push('provider_id = ?');
+      params.push(providerId);
+    }
+    if (licenseNo !== undefined) {
+      updates.push('license_no = ?');
+      params.push(licenseNo);
+    }
+    if (newPassword && String(newPassword).trim()) {
+      if (String(newPassword).trim().length < 6) {
+        res.status(400).json({
+          success: false,
+          message: 'รหัสผ่านใหม่ต้องมีความยาวอย่างน้อย 6 ตัวอักษร',
+        });
+        return;
+      }
+      updates.push('password = ?');
+      params.push(bcrypt.hashSync(String(newPassword).trim(), 10));
+      changes.push({
+        field: 'password',
+        label: 'รหัสผ่าน',
+        oldValue: '********',
+        newValue: 'รีเซ็ตรหัสผ่านใหม่โดย ADMIN',
+      });
+    }
+
+    updates.push('updated_at = ?');
+    params.push(Date.now());
+    params.push(targetId);
+
+    await dbExecute(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
+
+    await writeAuditLog({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      action: 'USER_UPDATE',
+      recordId: targetId,
+      details: `ปรับปรุงบัญชีผู้ใช้ @${targetUser.username} (${changes.map((c) => c.label).join(', ') || 'ข้อมูลทั่วไป'})`,
+      changes,
+    });
+
+    res.json({ success: true });
+  }
+);
+
+router.get(
+  '/registrations/pending',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (_req: Request, res: Response) => {
+    const pending = await dbQuery(
+      `SELECT id, username, name, email, role, department_id, status,
+              provider_id, position, license_no, created_at
+       FROM users WHERE status = 'PENDING' ORDER BY created_at DESC`
+    );
+    res.json(
+      pending.map((u) => ({
+        id: u.id,
+        username: u.username,
+        name: u.name,
+        email: u.email || '',
+        role: u.role,
+        departmentId: u.department_id || '',
+        status: u.status,
+        providerId: u.provider_id,
+        position: u.position,
+        licenseNo: u.license_no,
+        createdAt: Number(u.created_at),
+      }))
+    );
+  }
+);
+
+router.post(
+  '/registrations/:id/approve',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const targetId = req.params.id;
+    const { role } = req.body || {};
+    const rows = await dbQuery(`SELECT * FROM users WHERE id = ?`, [targetId]);
+    if (rows.length === 0) {
+      res.status(404).json({ success: false, message: 'ไม่พบคำขอสมัครสมาชิก' });
+      return;
+    }
+    const now = Date.now();
+    const assignedRole = role || rows[0].role || 'USER';
+    await dbExecute(
+      `UPDATE users SET status = 'ACTIVE', role = ?, approved_by = ?, approved_at = ?, updated_at = ? WHERE id = ?`,
+      [assignedRole, req.user!.id, now, now, targetId]
+    );
+    await writeAuditLog({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      action: 'USER_APPROVE',
+      recordId: targetId,
+      details: `อนุมัติสิทธิ์ผู้ใช้งาน @${rows[0].username} (${rows[0].name}) เป็นสิทธิ์ ${assignedRole}`,
+    });
+    res.json({ success: true });
+  }
+);
+
+router.post(
+  '/registrations/:id/reject',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const targetId = req.params.id;
+    const { reason } = req.body || {};
+    const rows = await dbQuery(`SELECT * FROM users WHERE id = ?`, [targetId]);
+    if (rows.length === 0) {
+      res.status(404).json({ success: false, message: 'ไม่พบคำขอสมัครสมาชิก' });
+      return;
+    }
+    await dbExecute(
+      `UPDATE users SET status = 'SUSPENDED', updated_at = ? WHERE id = ?`,
+      [Date.now(), targetId]
+    );
+    await writeAuditLog({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      action: 'USER_REJECT',
+      recordId: targetId,
+      details: `ปฏิเสธคำขอสมัครสมาชิก @${rows[0].username} (${rows[0].name}) เหตุผล: ${
+        reason || 'ไม่ผ่านการตรวจสอบสังกัด'
+      }`,
+    });
+    res.json({ success: true });
+  }
+);
+
+// ============================================================================
+// 8. ระบบบันทึกประวัติการใช้งาน (Audit Logs) และการตั้งค่าระบบ (App Settings)
+// ============================================================================
+
+router.get(
+  '/audit-logs',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { action, search, limit } = req.query;
+    const maxRows = Math.min(Number(limit || 500), 2000);
+    let logs = await dbQuery(
+      `SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT ${maxRows}`
+    );
+
+    if (action && action !== 'ALL') {
+      logs = logs.filter((l) => l.action === String(action));
+    }
+    if (search && String(search).trim()) {
+      const q = String(search).trim().toLowerCase();
+      logs = logs.filter(
+        (l) =>
+          (l.user_name && l.user_name.toLowerCase().includes(q)) ||
+          (l.details && l.details.toLowerCase().includes(q)) ||
+          (l.request_id && l.request_id.toLowerCase().includes(q)) ||
+          (l.record_id && l.record_id.toLowerCase().includes(q))
+      );
+    }
+
+    res.json(
+      logs.map((l) => ({
+        id: l.id,
+        timestamp: Number(l.timestamp),
+        userId: l.user_id,
+        userName: l.user_name,
+        action: l.action,
+        recordId: l.record_id,
+        requestId: l.request_id,
+        details: l.details,
+        changes: l.changes ? JSON.parse(l.changes) : [],
+      }))
+    );
+  }
+);
+
+router.get('/settings', requireAuth, async (_req: Request, res: Response) => {
+  const rows = await dbQuery<{ setting_key: string; setting_value: string }>(
+    `SELECT setting_key, setting_value FROM app_settings`
+  );
+  const settings: Record<string, string> = {};
+  for (const r of rows) settings[r.setting_key] = r.setting_value;
+  res.json({ success: true, settings });
+});
+
+router.put(
+  '/settings',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { settings } = req.body || {};
+    if (!settings || typeof settings !== 'object') {
+      res.status(400).json({ success: false, message: 'รูปแบบข้อมูลตั้งค่าไม่ถูกต้อง' });
+      return;
+    }
+    const now = Date.now();
+    for (const [k, v] of Object.entries(settings)) {
+      const existing = await dbQuery(
+        `SELECT setting_key FROM app_settings WHERE setting_key = ?`,
+        [k]
+      );
+      if (existing.length > 0) {
+        await dbExecute(
+          `UPDATE app_settings SET setting_value = ?, updated_at = ?, updated_by = ? WHERE setting_key = ?`,
+          [String(v), now, req.user!.id, k]
+        );
+      } else {
+        await dbExecute(
+          `INSERT INTO app_settings (setting_key, setting_value, updated_at, updated_by) VALUES (?, ?, ?, ?)`,
+          [k, String(v), now, req.user!.id]
+        );
+      }
+    }
+    await writeAuditLog({
+      userId: req.user!.id,
+      userName: req.user!.name,
+      action: 'MASTER_DATA_UPDATE',
+      details: `ปรับปรุงการตั้งค่าระบบและงบประมาณจัดสรร (${Object.keys(settings).join(', ')})`,
+    });
+    res.json({ success: true });
+  }
+);
+
+// ============================================================================
+// 9. ระบบสำรองและกู้คืนข้อมูลฝั่งเซิร์ฟเวอร์พร้อมตรวจสอบ SHA-256 Checksum (/backups)
+//    - สร้างไฟล์สำรองข้อมูล .json เก็บไว้ที่โฟลเดอร์ /data/backups
+//    - คำนวณค่า Hash SHA-256 เพื่อรับรองความถูกต้องของข้อมูลก่อนกู้คืนทุกครั้ง
+// ============================================================================
+
+const BACKUP_DIR = path.resolve(process.cwd(), 'data', 'backups');
+
+function ensureBackupDir(): void {
+  if (!fs.existsSync(BACKUP_DIR)) {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  }
+}
+
+router.get(
+  '/backups',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (_req: Request, res: Response) => {
+    const rows = await dbQuery(`SELECT * FROM backup_history ORDER BY created_at DESC`);
+    res.json(
+      rows.map((b) => ({
+        id: b.id,
+        filename: b.filename,
+        createdAt: Number(b.created_at),
+        createdBy: b.created_by,
+        checksumSha256: b.checksum_sha256,
+        sizeBytes: Number(b.size_bytes),
+        recordCounts: b.record_counts ? JSON.parse(b.record_counts) : {},
+        notes: b.notes,
+      }))
+    );
+  }
+);
+
+router.post(
+  '/backups',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    try {
+      ensureBackupDir();
+      const { notes } = req.body || {};
+
+      const [
+        workGroups,
+        departments,
+        categories,
+        users,
+        procurements,
+        considerations,
+        receivings,
+        auditLogs,
+        sequences,
+        appSettings,
+      ] = await Promise.all([
+        dbQuery(`SELECT * FROM work_groups`),
+        dbQuery(`SELECT * FROM departments`),
+        dbQuery(`SELECT * FROM procurement_categories`),
+        dbQuery(
+          `SELECT id, username, name, email, role, department_id, status, provider_id, position, license_no, created_at, updated_at FROM users`
+        ),
+        dbQuery(`SELECT * FROM procurements`),
+        dbQuery(`SELECT * FROM considerations`),
+        dbQuery(`SELECT * FROM receivings`),
+        dbQuery(`SELECT * FROM audit_logs`),
+        dbQuery(`SELECT * FROM document_sequences`),
+        dbQuery(`SELECT * FROM app_settings`),
+      ]);
+
+      const counts = {
+        workGroups: workGroups.length,
+        departments: departments.length,
+        categories: categories.length,
+        users: users.length,
+        procurements: procurements.length,
+        considerations: considerations.length,
+        receivings: receivings.length,
+        auditLogs: auditLogs.length,
+        sequences: sequences.length,
+      };
+
+      const dataPayload = {
+        workGroups,
+        departments,
+        categories,
+        users,
+        procurements,
+        considerations,
+        receivings,
+        auditLogs,
+        sequences,
+        appSettings,
+      };
+
+      const canonicalDataJson = JSON.stringify(dataPayload);
+      const checksumSha256 = crypto
+        .createHash('sha256')
+        .update(canonicalDataJson)
+        .digest('hex');
+
+      const now = Date.now();
+      const backupId = `bkp_${now}_${crypto.randomBytes(2).toString('hex')}`;
+      const filename = `samchuk_procurement_backup_${new Date(now)
+        .toISOString()
+        .replace(/[:.]/g, '-')}.json`;
+
+      const fullEnvelope = {
+        schemaVersion: '2.0.0-standalone',
+        backupId,
+        exportedAt: new Date(now).toISOString(),
+        exportedBy: req.user!.name,
+        hospital: 'โรงพยาบาลสามชุก จังหวัดสุพรรณบุรี',
+        checksumSha256,
+        counts,
+        data: dataPayload,
+      };
+
+      const serialized = JSON.stringify(fullEnvelope, null, 2);
+      const filePath = path.join(BACKUP_DIR, filename);
+      fs.writeFileSync(filePath, serialized, 'utf8');
+      const sizeBytes = Buffer.byteLength(serialized, 'utf8');
+
+      await dbExecute(
+        `INSERT INTO backup_history (
+          id, filename, created_at, created_by, checksum_sha256, size_bytes, record_counts, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          backupId,
+          filename,
+          now,
+          req.user!.name,
+          checksumSha256,
+          sizeBytes,
+          JSON.stringify(counts),
+          notes || 'สำรองข้อมูลมาตรฐานฝั่งเซิร์ฟเวอร์ (Verified Checksum)',
+        ]
+      );
+
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'BACKUP_CREATE',
+        recordId: backupId,
+        details: `สร้างไฟล์สำรองข้อมูลฝั่งเซิร์ฟเวอร์ ${filename} (SHA-256: ${checksumSha256.slice(0, 12)}...)`,
+      });
+
+      res.status(201).json({
+        success: true,
+        backup: {
+          id: backupId,
+          filename,
+          createdAt: now,
+          createdBy: req.user!.name,
+          checksumSha256,
+          sizeBytes,
+          recordCounts: counts,
+          notes: notes || 'สำรองข้อมูลมาตรฐานฝั่งเซิร์ฟเวอร์ (Verified Checksum)',
+        },
+        payload: fullEnvelope,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการสร้างชุดสำรองข้อมูลฝั่งเซิร์ฟเวอร์',
+      });
+    }
+  }
+);
+
+router.get(
+  '/backups/:id/download',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [req.params.id]);
+    if (rows.length === 0) {
+      res.status(404).json({ success: false, message: 'ไม่พบประวัติไฟล์สำรองข้อมูล' });
+      return;
+    }
+    const filePath = path.join(BACKUP_DIR, rows[0].filename);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ success: false, message: 'ไม่พบไฟล์สำรองข้อมูลบนดิสก์เซิร์ฟเวอร์' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${rows[0].filename}"`
+    );
+    res.send(fs.readFileSync(filePath, 'utf8'));
+  }
+);
+
+router.post(
+  '/backups/restore-preview',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { payload, backupId } = req.body || {};
+    let targetEnvelope = payload;
+
+    if (!targetEnvelope && backupId) {
+      const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
+      if (rows.length > 0) {
+        const filePath = path.join(BACKUP_DIR, rows[0].filename);
+        if (fs.existsSync(filePath)) {
+          targetEnvelope = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        }
+      }
+    }
+
+    if (!targetEnvelope || !targetEnvelope.data) {
+      res.status(400).json({
+        success: false,
+        message: 'ไม่พบโครงสร้างข้อมูลสำรองที่ถูกต้อง (Missing data envelope)',
+      });
+      return;
+    }
+
+    const computedHash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(targetEnvelope.data))
+      .digest('hex');
+
+    const checksumValid =
+      !targetEnvelope.checksumSha256 ||
+      targetEnvelope.checksumSha256 === computedHash;
+
+    res.json({
+      success: true,
+      schemaVersion: targetEnvelope.schemaVersion || 'legacy-1.x',
+      exportedAt: targetEnvelope.exportedAt,
+      exportedBy: targetEnvelope.exportedBy,
+      checksumValid,
+      expectedChecksum: targetEnvelope.checksumSha256 || null,
+      computedChecksum: computedHash,
+      counts: {
+        workGroups: (targetEnvelope.data.workGroups || []).length,
+        departments: (targetEnvelope.data.departments || []).length,
+        categories: (targetEnvelope.data.categories || []).length,
+        procurements: (targetEnvelope.data.procurements || []).length,
+        considerations: (targetEnvelope.data.considerations || []).length,
+        receivings: (targetEnvelope.data.receivings || []).length,
+        sequences: (targetEnvelope.data.sequences || []).length,
+      },
+    });
+  }
+);
+
+router.post(
+  '/backups/restore',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    const { payload, backupId } = req.body || {};
+    let targetEnvelope = payload;
+
+    if (!targetEnvelope && backupId) {
+      const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
+      if (rows.length > 0) {
+        const filePath = path.join(BACKUP_DIR, rows[0].filename);
+        if (fs.existsSync(filePath)) {
+          targetEnvelope = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        }
+      }
+    }
+
+    if (!targetEnvelope || !targetEnvelope.data) {
+      res.status(400).json({
+        success: false,
+        message: 'ไม่พบข้อมูลสำรองที่ต้องการกู้คืน',
+      });
+      return;
+    }
+
+    const computedHash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(targetEnvelope.data))
+      .digest('hex');
+
+    if (
+      targetEnvelope.checksumSha256 &&
+      targetEnvelope.checksumSha256 !== computedHash
+    ) {
+      res.status(400).json({
+        success: false,
+        message:
+          'Checksum SHA-256 ของไฟล์สำรองไม่ตรงกับข้อมูลจริง ปฏิเสธการกู้คืนเพื่อป้องกันข้อมูลเสียหาย',
+      });
+      return;
+    }
+
+    try {
+      const d = targetEnvelope.data;
+      const now = Date.now();
+
+      await withTransaction(async (tx) => {
+        for (const wg of d.workGroups || []) {
+          const exists = await tx.query(`SELECT id FROM work_groups WHERE id = ?`, [wg.id]);
+          if (exists.length === 0) {
+            await tx.execute(
+              `INSERT INTO work_groups (id, name, prefix, is_active, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+              [
+                wg.id,
+                wg.name,
+                wg.prefix || '',
+                wg.is_active ?? (wg.isActive ? 1 : 0),
+                wg.created_at || now,
+                now,
+              ]
+            );
+          }
+        }
+
+        for (const dept of d.departments || []) {
+          const exists = await tx.query(`SELECT id FROM departments WHERE id = ?`, [dept.id]);
+          if (exists.length === 0) {
+            await tx.execute(
+              `INSERT INTO departments (id, name, prefix, request_prefix, work_group_id, is_active, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                dept.id,
+                dept.name,
+                dept.prefix || '',
+                dept.request_prefix ?? dept.requestPrefix ?? 'สพ.',
+                dept.work_group_id ?? dept.workGroupId ?? 'wg_1',
+                dept.is_active ?? (dept.isActive ? 1 : 0),
+                dept.created_at || now,
+                now,
+              ]
+            );
+          }
+        }
+
+        for (const cat of d.categories || []) {
+          const exists = await tx.query(
+            `SELECT id FROM procurement_categories WHERE id = ?`,
+            [cat.id]
+          );
+          if (exists.length === 0) {
+            await tx.execute(
+              `INSERT INTO procurement_categories (id, name, department_id, is_active, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+              [
+                cat.id,
+                cat.name,
+                cat.department_id ?? cat.departmentId ?? 'dept_1',
+                cat.is_active ?? (cat.isActive ? 1 : 0),
+                cat.created_at || now,
+                now,
+              ]
+            );
+          }
+        }
+
+        for (const p of d.procurements || []) {
+          const reqId = p.request_id ?? p.requestId;
+          const reqDate = p.request_date ?? p.requestDate;
+          const fy = p.fiscal_year ?? p.fiscalYear ?? getFiscalYear(reqDate);
+          const amt =
+            p.amount === null || p.amount === undefined || p.amount === ''
+              ? null
+              : Number(p.amount).toFixed(2);
+
+          const exists = await tx.query(`SELECT id FROM procurements WHERE id = ?`, [p.id]);
+          if (exists.length > 0) {
+            await tx.execute(
+              `UPDATE procurements
+               SET request_id = ?, request_date = ?, fiscal_year = ?, category = ?,
+                   item_count = ?, amount = ?, company = ?, remarks = ?,
+                   official_number = ?, type = ?, department_id = ?,
+                   is_deleted = ?, is_locked = ?, updated_at = ?
+               WHERE id = ?`,
+              [
+                reqId,
+                reqDate,
+                fy,
+                p.category || '',
+                Number(p.item_count ?? p.itemCount ?? 1),
+                amt,
+                p.company || '',
+                p.remarks || '',
+                p.official_number ?? p.officialNumber ?? null,
+                p.type || 'PURCHASE',
+                p.department_id ?? p.departmentId ?? 'dept_1',
+                p.is_deleted ?? (p.isDeleted ? 1 : 0),
+                p.is_locked ?? (p.isLocked ? 1 : 0),
+                now,
+                p.id,
+              ]
+            );
+          } else {
+            await tx.execute(
+              `INSERT INTO procurements (
+                id, request_id, request_date, fiscal_year, category, item_count, amount,
+                company, remarks, official_number, type, department_id, created_by,
+                created_at, updated_at, is_deleted, is_locked
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                p.id,
+                reqId,
+                reqDate,
+                fy,
+                p.category || '',
+                Number(p.item_count ?? p.itemCount ?? 1),
+                amt,
+                p.company || '',
+                p.remarks || '',
+                p.official_number ?? p.officialNumber ?? null,
+                p.type || 'PURCHASE',
+                p.department_id ?? p.departmentId ?? 'dept_1',
+                p.created_by ?? p.createdBy ?? req.user!.id,
+                p.created_at ?? p.createdAt ?? now,
+                now,
+                p.is_deleted ?? (p.isDeleted ? 1 : 0),
+                p.is_locked ?? (p.isLocked ? 1 : 0),
+              ]
+            );
+          }
+        }
+
+        for (const c of d.considerations || []) {
+          const procId = c.procurement_id ?? c.procurementId;
+          if (!procId) continue;
+          const exists = await tx.query(
+            `SELECT id FROM considerations WHERE procurement_id = ?`,
+            [procId]
+          );
+          if (exists.length === 0) {
+            await tx.execute(
+              `INSERT INTO considerations (
+                id, procurement_id, request_id, consideration_number, consideration_date,
+                created_by, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                c.id || `cons_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+                procId,
+                c.request_id ?? c.requestId,
+                c.consideration_number ?? c.considerationNumber,
+                c.consideration_date ?? c.considerationDate,
+                c.created_by || req.user!.id,
+                c.created_at || now,
+                now,
+              ]
+            );
+          }
+        }
+
+        for (const r of d.receivings || []) {
+          const procId = r.procurement_id ?? r.procurementId;
+          if (!procId) continue;
+          const exists = await tx.query(
+            `SELECT id FROM receivings WHERE procurement_id = ?`,
+            [procId]
+          );
+          if (exists.length === 0) {
+            await tx.execute(
+              `INSERT INTO receivings (
+                id, procurement_id, request_id, delivery_note_no, receive_date,
+                created_by, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              [
+                r.id || `recv_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+                procId,
+                r.request_id ?? r.requestId,
+                r.delivery_note_no ?? r.deliveryNoteNo,
+                r.receive_date ?? r.receiveDate,
+                r.created_by || req.user!.id,
+                r.created_at || now,
+                now,
+              ]
+            );
+          }
+        }
+
+        for (const seq of d.sequences || []) {
+          const existingSeq = await tx.query<{ current_seq: number }>(
+            `SELECT current_seq FROM document_sequences
+             WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
+            [seq.scope_type, seq.fiscal_year, seq.scope_key]
+          );
+          if (existingSeq.length > 0) {
+            const maxSeq = Math.max(
+              Number(existingSeq[0].current_seq),
+              Number(seq.current_seq)
+            );
+            await tx.execute(
+              `UPDATE document_sequences SET current_seq = ?, updated_at = ?
+               WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
+              [maxSeq, now, seq.scope_type, seq.fiscal_year, seq.scope_key]
+            );
+          } else {
+            await tx.execute(
+              `INSERT INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
+               VALUES (?, ?, ?, ?, ?)`,
+              [seq.scope_type, seq.fiscal_year, seq.scope_key, seq.current_seq, now]
+            );
+          }
+        }
+      });
+
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'BACKUP_RESTORE',
+        details: `กู้คืนข้อมูลจากชุดสำรองข้อมูลสำเร็จ (Checksum SHA-256: ${computedHash.slice(0, 12)}...)`,
+      });
+
+      res.json({
+        success: true,
+        message: 'กู้คืนข้อมูลและปรับปรุงลำดับเลขทะเบียนอย่างปลอดภัยเรียบร้อยแล้ว',
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        message: 'เกิดข้อผิดพลาดในการกู้คืนข้อมูล',
+      });
+    }
+  }
+);
+
+export default router;

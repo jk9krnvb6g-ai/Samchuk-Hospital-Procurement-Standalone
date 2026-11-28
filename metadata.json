@@ -1,0 +1,6 @@
+{
+  "name": "Samchuk Hospital Procurement Registry System — Standalone",
+  "description": "ระบบทะเบียนคุมพัสดุ จัดซื้อ (PO) จัดจ้าง (HO) และทะเบียนคุมอื่นๆ โรงพยาบาลสามชุก (Standalone Architecture)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
