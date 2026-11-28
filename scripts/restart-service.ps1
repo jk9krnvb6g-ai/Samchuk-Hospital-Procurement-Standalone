@@ -7,13 +7,14 @@
 param(
     [string]$ServiceName = "ProcurementStandalone",
     [string]$InstallRoot = "D:\WebApps\Procurement",
+    [string]$HostIp      = "10.2.0.23",
     [int]$Port           = 4102
 )
 
 $ErrorActionPreference = "Stop"
 
 Write-Host "=== Restarting '$ServiceName' ===" -ForegroundColor Cyan
-& "$PSScriptRoot\stop-service.ps1" -ServiceName $ServiceName -InstallRoot $InstallRoot
+& "$PSScriptRoot\stop-service.ps1" -ServiceName $ServiceName -InstallRoot $InstallRoot -Port $Port
 if ($LASTEXITCODE -ne 0) {
     throw "stop-service.ps1 failed with exit code $LASTEXITCODE"
 }
@@ -25,7 +26,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 Start-Sleep -Seconds 3
 
-& "$PSScriptRoot\check-health.ps1" -ServiceName $ServiceName -InstallRoot $InstallRoot -Port $Port
+& "$PSScriptRoot\check-health.ps1" -ServiceName $ServiceName -InstallRoot $InstallRoot -HostIp $HostIp -Port $Port
 if ($LASTEXITCODE -ne 0) {
     throw "check-health.ps1 failed with exit code $LASTEXITCODE"
 }

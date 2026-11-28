@@ -15,6 +15,7 @@ param(
     [string]$HostIp = "10.2.0.23",
     [int]$Port = 4102,
     [string]$ServiceName = "ProcurementStandalone",
+    [string]$InstallRoot = "D:\WebApps\Procurement",
     [string]$ExpectedDbEngine = "mysql",
     [string]$ExpectedCommit = "",
     [switch]$AllowSelfSignedInDev
@@ -22,7 +23,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "=== [$ServiceName] Production Health & Identity Check on https://${HostIp}:${Port} ===" -ForegroundColor Cyan
+Write-Host "=== [$ServiceName] Production Health & Identity Check on https://${HostIp}:${Port} (InstallRoot: $InstallRoot) ===" -ForegroundColor Cyan
 
 # 1. Verify Expected Windows Service Name & Actual Process Identity
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue

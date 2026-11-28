@@ -293,18 +293,11 @@ export async function createApp(options?: {
       app.use(vite.middlewares);
     } else {
       // โหมดใช้งานจริง (Production): เสิร์ฟ Static Files จาก dist/ ภายใต้ /Procurement/
-      app.use(frontendMountPath, express.static(distPath, { index: false }));
-      app.use('/', express.static(distPath, { index: false }));
+      app.use(frontendMountPath, express.static(distPath, { index: false, redirect: false }));
+      app.use('/', express.static(distPath, { index: false, redirect: false }));
 
-      // Redirect `/Procurement` (ไม่มี /) ไปยัง `/Procurement/`
-      if (frontendMountPath !== '/') {
-        app.get(frontendMountPath, (_req: Request, res: Response) => {
-          res.redirect(302, frontendBasePath);
-        });
-      }
-
-      // SPA Fallback สำหรับทุกหน้าภายใต้ `/Procurement/*` และ `/`
-      // P0-07: ห้ามส่ง Empty HTML พร้อม HTTP 200 หาก dist/index.html หรือ Assets หายไป ต้องตอบ HTTP 503 เสมอ
+      // SPA Fallback สำหรับทุกหน้าภายใต้ `/Procurement/` และ `/Procurement/*`
+      // P0-05 & P0-07: ห้ามส่ง Empty HTML พร้อม HTTP 200 หาก dist/index.html หรือ Assets หายไป ต้องตอบ HTTP 503 เสมอ
       const sendSpaIndex = (_req: Request, res: Response) => {
         const check = verifyFrontendBuildArtifacts(distPath, isProd);
         if (!check.valid) {
@@ -317,13 +310,55 @@ export async function createApp(options?: {
           });
           return;
         }
-        res.sendFile(distIndexHtml);
+        res.status(200).type('html').sendFile(distIndexHtml);
       };
+
+      // P0-05: แยกพฤติกรรม `/Procurement` (ไม่มี /) และ `/Procurement/` (มี /) อย่างชัดเจน
+      // เนื่องจาก Express 4 มีค่าเริ่มต้น strict routing = false ทำให้ app.get('/Procurement') จับทั้งสองรูปแบบ
+      // - GET /Procurement  (ไม่มี /) -> HTTP 302 Redirect ไปยัง /Procurement/
+      // - GET /Procurement/ (มี /)    -> HTTP 200 เสิร์ฟ dist/index.html (Content-Type: text/html)
+      if (frontendMountPath !== '/') {
+        app.get(frontendMountPath, (req: Request, res: Response) => {
+          const rawPath = (req.originalUrl || req.url || '').split('?')[0];
+          if (rawPath === frontendMountPath) {
+            res.redirect(302, frontendBasePath);
+            return;
+          }
+          sendSpaIndex(req, res);
+        });
+      }
 
       app.get(`${frontendMountPath}/*`, sendSpaIndex);
       app.get('*', sendSpaIndex);
     }
   }
+
+  // 7. Global Express Error Handler — ป้องกัน Unhandled Rejection / Malformed JSON Body ไม่ให้ Request ค้าง
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) {
+      return;
+    }
+    if (err instanceof SyntaxError && 'status' in err && (err as any).status === 400) {
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_JSON_PAYLOAD',
+        message: 'รูปแบบข้อมูล JSON ในคำขอไม่ถูกต้อง (Malformed JSON Request Body)',
+      });
+      return;
+    }
+    console.error(
+      JSON.stringify({
+        event: 'EXPRESS_UNHANDLED_ERROR',
+        code: err?.code || null,
+        message: err?.message || 'Internal Server Error',
+      })
+    );
+    res.status(err?.statusCode || err?.status || 500).json({
+      success: false,
+      code: err?.code || 'INTERNAL_SERVER_ERROR',
+      message: 'เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์',
+    });
+  });
 
   return app;
 }

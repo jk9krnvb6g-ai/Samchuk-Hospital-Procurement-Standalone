@@ -101,7 +101,7 @@ function Test-PortOwnedByTargetService {
 
 function Invoke-AppRollback {
     param([string]$SourceReleaseDir)
-    Write-DeployLog "=== [STEP 13] INITIATING AUTOMATIC APPLICATION ROLLBACK ===" "WARN"
+    Write-DeployLog "=== [STEP 13] INITIATING AUTOMATIC CLEAN APPLICATION ROLLBACK ===" "WARN"
     if (-not $SourceReleaseDir -or -not (Test-Path $SourceReleaseDir)) {
         Write-DeployLog "Rollback release directory '$SourceReleaseDir' not found. Rollback FAILED." "ERROR"
         return $false
@@ -119,23 +119,34 @@ function Invoke-AppRollback {
     }
 
     try {
-        # 1. Stop Target Service Only
-        & "$PSScriptRoot\..\scripts\stop-service.ps1" -ServiceName $ServiceName -InstallRoot $InstallRoot
+        # 1. Verify Previous Release Backup Integrity BEFORE touching $appDir
+        $backupAppDir = Join-Path $SourceReleaseDir "App"
+        if (-not (Test-Path $backupAppDir) -or -not (Test-Path "$backupAppDir\package.json")) {
+            throw "Missing or incomplete '$backupAppDir' backup folder during rollback."
+        }
+
+        # 2. Stop Target Service Only
+        & "$PSScriptRoot\..\scripts\stop-service.ps1" -ServiceName $ServiceName -InstallRoot $InstallRoot -Port $Port
         Assert-NativeExitCode "Rollback: Stop Service $ServiceName"
 
-        # 2. Restore Previous Release Files
-        if (-not (Test-Path "$SourceReleaseDir\App")) {
-            throw "Missing '$SourceReleaseDir\App' backup folder during rollback."
+        # 3. P0-07: Clean Release Directory Replacement — Remove failed $appDir completely so NO files,
+        #    dist bundles, or node_modules from the failed release remain.
+        if (Test-Path $appDir) {
+            Write-DeployLog "Removing failed release directory '$appDir' completely before restoring previous release..." "INFO"
+            Remove-Item -Path $appDir -Recurse -Force
         }
-        if (-not (Test-Path $appDir)) {
-            New-Item -ItemType Directory -Path $appDir -Force | Out-Null
-        }
-        Copy-Item -Path "$SourceReleaseDir\App\*" -Destination $appDir -Recurse -Force
-        Write-DeployLog "Restored previous application release from $SourceReleaseDir\App" "INFO"
+        New-Item -ItemType Directory -Path $appDir -Force | Out-Null
 
-        # Ensure dependencies exist in restored release; if node_modules was not archived, restore deterministically from package-lock.json
+        # 4. Restore Previous Release Files into Clean $appDir
+        Copy-Item -Path "$backupAppDir\*" -Destination $appDir -Recurse -Force
+        if (Test-Path $metaFile) {
+            Copy-Item -Path $metaFile -Destination "$appDir\release_metadata.json" -Force
+        }
+        Write-DeployLog "Cleanly restored previous application release ($expectedPrevCommit) from $backupAppDir into fresh $appDir" "INFO"
+
+        # 5. Ensure dependencies match restored package-lock.json
         if (-not (Test-Path "$appDir\node_modules")) {
-            Write-DeployLog "Restoring dependencies from lockfile via npm ci in $appDir..." "INFO"
+            Write-DeployLog "Restoring dependencies deterministically from package-lock.json via npm ci in $appDir..." "INFO"
             Push-Location $appDir
             try {
                 & npm ci
@@ -145,7 +156,18 @@ function Invoke-AppRollback {
             }
         }
 
-        # 3. Restore Previous Configuration if present
+        if (-not (Test-Path "$appDir\dist\index.html")) {
+            Write-DeployLog "Rebuilding frontend bundle for restored release in $appDir..." "INFO"
+            Push-Location $appDir
+            try {
+                & npm run build
+                Assert-NativeExitCode "Rollback: npm run build"
+            } finally {
+                Pop-Location
+            }
+        }
+
+        # 6. Restore Previous Configuration if present
         if (Test-Path "$SourceReleaseDir\Config\.env") {
             if (-not (Test-Path $configDir)) { New-Item -ItemType Directory -Path $configDir -Force | Out-Null }
             Copy-Item -Path "$SourceReleaseDir\Config\.env" -Destination "$configDir\.env" -Force
@@ -153,27 +175,27 @@ function Invoke-AppRollback {
             Write-DeployLog "Restored previous .env configuration." "INFO"
         }
 
-        # 4. Restore Service Configuration XML if present
+        # 7. Restore Service Configuration XML if present
         if (Test-Path "$SourceReleaseDir\Service\$ServiceName.xml") {
             if (-not (Test-Path $serviceDir)) { New-Item -ItemType Directory -Path $serviceDir -Force | Out-Null }
             Copy-Item -Path "$SourceReleaseDir\Service\$ServiceName.xml" -Destination "$serviceDir\$ServiceName.xml" -Force
             Write-DeployLog "Restored previous WinSW service configuration XML." "INFO"
         }
 
-        # 5. Start Previous Release
+        # 8. Start Previous Release
         & "$PSScriptRoot\..\scripts\start-service.ps1" -ServiceName $ServiceName -InstallRoot $InstallRoot -Port $Port
         Assert-NativeExitCode "Rollback: Start Service $ServiceName"
         Start-Sleep -Seconds 4
 
-        # 6. Verify Previous Git Commit & Full Health Check
+        # 9. Verify Previous Git Commit & Full Health Check
         if ($expectedPrevCommit) {
-            & "$PSScriptRoot\..\scripts\check-health.ps1" -HostIp $HostIp -Port $Port -ServiceName $ServiceName -ExpectedCommit $expectedPrevCommit
+            & "$PSScriptRoot\..\scripts\check-health.ps1" -HostIp $HostIp -Port $Port -ServiceName $ServiceName -InstallRoot $InstallRoot -ExpectedCommit $expectedPrevCommit
         } else {
-            & "$PSScriptRoot\..\scripts\check-health.ps1" -HostIp $HostIp -Port $Port -ServiceName $ServiceName
+            & "$PSScriptRoot\..\scripts\check-health.ps1" -HostIp $HostIp -Port $Port -ServiceName $ServiceName -InstallRoot $InstallRoot
         }
         Assert-NativeExitCode "Rollback: Post-Rollback Health & Commit Verification"
 
-        Write-DeployLog "=== [ROLLBACK VERIFIED] Previous release (Commit: $expectedPrevCommit) restored and verified healthy ===" "PASS"
+        Write-DeployLog "=== [ROLLBACK VERIFIED] Clean previous release (Commit: $expectedPrevCommit) restored and verified healthy ===" "PASS"
         return $true
     } catch {
         Write-DeployLog "CRITICAL: Rollback failed verification: $($_.Exception.Message)" "ERROR"
@@ -469,15 +491,19 @@ try {
     Write-DeployLog "=== [STEP 9/13] STOP TARGET SERVICE ($ServiceName) ==="
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($svc -and $svc.Status -ne 'Stopped') {
-        & "$sourceRepoRoot\scripts\stop-service.ps1" -ServiceName $ServiceName -InstallRoot $InstallRoot
+        & "$sourceRepoRoot\scripts\stop-service.ps1" -ServiceName $ServiceName -InstallRoot $InstallRoot -Port $Port
         Assert-NativeExitCode "stop-service.ps1"
     }
 
-    # STEP 10 — ACTIVATE VALIDATED RELEASE
-    Write-DeployLog "=== [STEP 10/13] ACTIVATE VALIDATED RELEASE ==="
-    if (-not (Test-Path $appDir)) {
-        New-Item -ItemType Directory -Path $appDir -Force | Out-Null
+    # STEP 10 — ACTIVATE VALIDATED RELEASE (P0-07: Clean Release Directory Replacement)
+    Write-DeployLog "=== [STEP 10/13] ACTIVATE VALIDATED RELEASE (CLEAN DIRECTORY SWITCH) ==="
+    if (-not (Test-Path "$stagingReleaseDir\dist\index.html") -or -not (Test-Path "$stagingReleaseDir\package-lock.json")) {
+        throw "[FAIL-CLOSED] Staging release at '$stagingReleaseDir' is incomplete. Aborting directory switch."
     }
+    if (Test-Path $appDir) {
+        Remove-Item -Path $appDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $appDir -Force | Out-Null
     Copy-Item -Path "$stagingReleaseDir\*" -Destination $appDir -Recurse -Force
     Copy-Item -Path $prodEnvFile -Destination "$appDir\.env" -Force
 
@@ -491,7 +517,7 @@ try {
         port         = $Port
     } | ConvertTo-Json
     Set-Content -Path "$appDir\release_metadata.json" -Value $activeMeta -Encoding UTF8
-    Write-DeployLog "[STEP 10 PASS] Activated staging release ($resolvedTargetCommit) into $appDir" "PASS"
+    Write-DeployLog "[STEP 10 PASS] Cleanly activated staging release ($resolvedTargetCommit) into fresh $appDir" "PASS"
 
     # STEP 11 — START TARGET SERVICE
     Write-DeployLog "=== [STEP 11/13] START TARGET SERVICE ($ServiceName) ==="
@@ -505,7 +531,7 @@ try {
 
     # STEP 12 — VERIFY HEALTH AND RELEASE IDENTITY
     Write-DeployLog "=== [STEP 12/13] VERIFY HEALTH AND RELEASE IDENTITY ==="
-    & "$appDir\scripts\check-health.ps1" -HostIp $HostIp -Port $Port -ServiceName $ServiceName -ExpectedCommit $resolvedTargetCommit
+    & "$appDir\scripts\check-health.ps1" -HostIp $HostIp -Port $Port -ServiceName $ServiceName -InstallRoot $InstallRoot -ExpectedCommit $resolvedTargetCommit
     Assert-NativeExitCode "check-health.ps1"
 
     Write-DeployLog "=== [DEPLOYMENT COMPLETED SUCCESSFULLY: Commit $resolvedTargetCommit Active on Port $Port] ===" "PASS"

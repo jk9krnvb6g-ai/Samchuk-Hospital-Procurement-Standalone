@@ -5,6 +5,7 @@
 
 param(
     [string]$ServiceName = "ProcurementStandalone",
+    [string]$InstallRoot = "D:\WebApps\Procurement",
     [int]$Port           = 4102
 )
 

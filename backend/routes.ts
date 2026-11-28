@@ -136,6 +136,58 @@ function verifyPasswordHash(plainPassword: string, storedHash: string): boolean 
   return crypto.timingSafeEqual(a, b);
 }
 
+/**
+ * P0-02: Safe Cross-Database JSON Column Parser (MySQL 8.0 JSON vs SQLite TEXT)
+ * - ใน MySQL 8.0 คอลัมน์ชนิด JSON (เช่น audit_logs.changes, backup_history.record_counts)
+ *   จะถูก mysql2 driver แปลงเป็น JavaScript Array/Object มาให้โดยอัตโนมัติ (เช่น `[]` หรือ `{}`)
+ *   ซึ่งหากนำไปเข้า `JSON.parse([])` จะถูกแปลงเป็น `JSON.parse("")` และเกิด
+ *   `SyntaxError: Unexpected end of JSON input` ทันที!
+ * - ฟังก์ชันนี้รองรับทั้ง Object/Array ที่ผ่านการ Parse มาแล้ว, JSON String จาก SQLite,
+ *   ค่า null/undefined/empty string และ JSON ที่เสียหาย (Malformed JSON) โดยไม่โยน Unhandled Error
+ */
+export function safeParseJsonColumn<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw === 'object') {
+    if (Buffer.isBuffer(raw)) {
+      const str = raw.toString('utf8').trim();
+      if (!str) return fallback;
+      try {
+        const parsed = JSON.parse(str);
+        return (parsed ?? fallback) as T;
+      } catch (err: any) {
+        console.warn(`[JSON_PARSE_WARN] Malformed JSON Buffer column: ${err?.message || err}`);
+        return fallback;
+      }
+    }
+    if (Array.isArray(fallback)) {
+      return (Array.isArray(raw) ? raw : fallback) as T;
+    }
+    return raw as T;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return fallback;
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed === null || parsed === undefined) {
+        return fallback;
+      }
+      if (Array.isArray(fallback) && !Array.isArray(parsed)) {
+        return fallback;
+      }
+      return parsed as T;
+    } catch (err: any) {
+      console.warn(`[JSON_PARSE_WARN] Malformed JSON string column: ${err?.message || err}`);
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
 async function writeAuditLog(params: {
   userId: string;
   userName: string;
@@ -145,7 +197,7 @@ async function writeAuditLog(params: {
   details: string;
   changes?: AuditFieldChange[];
 }): Promise<void> {
-  const id = `audit_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const id = `audit_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
   await dbExecute(
     `INSERT INTO audit_logs (
       id, timestamp, user_id, user_name, action, record_id, request_id, details, changes
@@ -1651,7 +1703,7 @@ router.post(
         });
 
         const fy = getFiscalYear(requestDate);
-        const newId = `proc_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const newId = `proc_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
         const now = Date.now();
 
         await tx.execute(
@@ -1697,7 +1749,7 @@ router.post(
               created_by, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
             [
-              `cons_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              `cons_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
               newId,
               finalRequestId,
               issuedConsiderationNumber,
@@ -1727,7 +1779,7 @@ router.post(
               created_by, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
             [
-              `recv_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              `recv_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
               newId,
               finalRequestId,
               issuedDeliveryNoteNo,
@@ -1747,7 +1799,7 @@ router.post(
           considerationNumber: issuedConsiderationNumber,
           deliveryNoteNo: issuedDeliveryNoteNo,
         };
-      });
+      }, { operation: 'create_procurement' });
 
       if (result.isWarning) {
         res.status(409).json({
@@ -1779,8 +1831,18 @@ router.post(
         ...result,
       });
     } catch (err: any) {
+      console.error(
+        JSON.stringify({
+          event: 'CREATE_PROCUREMENT_ERROR',
+          code: err?.code || null,
+          errno: err?.errno || null,
+          sqlState: err?.sqlState || null,
+          message: err?.message || 'Unknown error',
+        })
+      );
       res.status(500).json({
         success: false,
+        code: err?.code || 'CREATE_PROCUREMENT_FAILED',
         message: 'เกิดข้อผิดพลาดในการบันทึกรายการทะเบียน',
       });
     }
@@ -2243,24 +2305,32 @@ router.delete(
 );
 
 router.get('/procurements/:id/history', requireAuth, async (req: Request, res: Response) => {
-  const logs = await dbQuery(
-    `SELECT * FROM audit_logs WHERE record_id = ? ORDER BY timestamp DESC`,
-    [req.params.id]
-  );
-  res.json({
-    success: true,
-    history: logs.map((l) => ({
-      id: l.id,
-      timestamp: Number(l.timestamp),
-      userId: l.user_id,
-      userName: l.user_name,
-      action: l.action,
-      recordId: l.record_id,
-      requestId: l.request_id,
-      details: l.details,
-      changes: l.changes ? JSON.parse(l.changes) : [],
-    })),
-  });
+  try {
+    const logs = await dbQuery(
+      `SELECT * FROM audit_logs WHERE record_id = ? ORDER BY timestamp DESC`,
+      [req.params.id]
+    );
+    res.json({
+      success: true,
+      history: logs.map((l) => ({
+        id: l.id,
+        timestamp: Number(l.timestamp),
+        userId: l.user_id,
+        userName: l.user_name,
+        action: l.action,
+        recordId: l.record_id,
+        requestId: l.request_id,
+        details: l.details,
+        changes: safeParseJsonColumn<AuditFieldChange[]>(l.changes, []),
+      })),
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      code: 'HISTORY_FETCH_FAILED',
+      message: 'ไม่สามารถดึงประวัติการแก้ไขรายการได้',
+    });
+  }
 });
 
 // ============================================================================
@@ -3246,49 +3316,65 @@ router.get(
   requireAuth,
   requireRole(['ADMIN']),
   async (req: Request, res: Response) => {
-    const { action, search, limit } = req.query;
-    const maxRows = Math.min(Number(limit || 500), 2000);
-    let logs = await dbQuery(
-      `SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT ${maxRows}`
-    );
-
-    if (action && action !== 'ALL') {
-      logs = logs.filter((l) => l.action === String(action));
-    }
-    if (search && String(search).trim()) {
-      const q = String(search).trim().toLowerCase();
-      logs = logs.filter(
-        (l) =>
-          (l.user_name && l.user_name.toLowerCase().includes(q)) ||
-          (l.details && l.details.toLowerCase().includes(q)) ||
-          (l.request_id && l.request_id.toLowerCase().includes(q)) ||
-          (l.record_id && l.record_id.toLowerCase().includes(q))
+    try {
+      const { action, search, limit } = req.query;
+      const maxRows = Math.min(Number(limit || 500), 2000);
+      let logs = await dbQuery(
+        `SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT ${maxRows}`
       );
-    }
 
-    res.json(
-      logs.map((l) => ({
-        id: l.id,
-        timestamp: Number(l.timestamp),
-        userId: l.user_id,
-        userName: l.user_name,
-        action: l.action,
-        recordId: l.record_id,
-        requestId: l.request_id,
-        details: l.details,
-        changes: l.changes ? JSON.parse(l.changes) : [],
-      }))
-    );
+      if (action && action !== 'ALL') {
+        logs = logs.filter((l) => l.action === String(action));
+      }
+      if (search && String(search).trim()) {
+        const q = String(search).trim().toLowerCase();
+        logs = logs.filter(
+          (l) =>
+            (l.user_name && l.user_name.toLowerCase().includes(q)) ||
+            (l.details && l.details.toLowerCase().includes(q)) ||
+            (l.request_id && l.request_id.toLowerCase().includes(q)) ||
+            (l.record_id && l.record_id.toLowerCase().includes(q))
+        );
+      }
+
+      res.json(
+        logs.map((l) => ({
+          id: l.id,
+          timestamp: Number(l.timestamp),
+          userId: l.user_id,
+          userName: l.user_name,
+          action: l.action,
+          recordId: l.record_id,
+          requestId: l.request_id,
+          details: l.details,
+          changes: safeParseJsonColumn<AuditFieldChange[]>(l.changes, []),
+        }))
+      );
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        code: 'AUDIT_LOGS_FETCH_FAILED',
+        message: 'ไม่สามารถดึงข้อมูลประวัติการใช้งานระบบได้',
+      });
+    }
   }
 );
 
 router.get('/settings', requireAuth, async (_req: Request, res: Response) => {
-  const rows = await dbQuery<{ setting_key: string; setting_value: string }>(
-    `SELECT setting_key, setting_value FROM app_settings`
-  );
-  const settings: Record<string, string> = {};
-  for (const r of rows) settings[r.setting_key] = r.setting_value;
-  res.json({ success: true, settings });
+  try {
+    const rows = await dbQuery<{ setting_key: string; setting_value: string }>(
+      `SELECT setting_key, setting_value FROM app_settings`
+    );
+    const settings: Record<string, string> = {};
+    for (const r of rows) settings[r.setting_key] = r.setting_value;
+    res.json({ success: true, settings });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      code: 'SETTINGS_FETCH_FAILED',
+      message: 'ไม่สามารถดึงข้อมูลการตั้งค่าระบบได้',
+    });
+  }
 });
 
 router.put(
@@ -3296,36 +3382,44 @@ router.put(
   requireAuth,
   requireRole(['ADMIN']),
   async (req: Request, res: Response) => {
-    const { settings } = req.body || {};
-    if (!settings || typeof settings !== 'object') {
-      res.status(400).json({ success: false, message: 'รูปแบบข้อมูลตั้งค่าไม่ถูกต้อง' });
-      return;
-    }
-    const now = Date.now();
-    for (const [k, v] of Object.entries(settings)) {
-      const existing = await dbQuery(
-        `SELECT setting_key FROM app_settings WHERE setting_key = ?`,
-        [k]
-      );
-      if (existing.length > 0) {
-        await dbExecute(
-          `UPDATE app_settings SET setting_value = ?, updated_at = ?, updated_by = ? WHERE setting_key = ?`,
-          [String(v), now, req.user!.id, k]
-        );
-      } else {
-        await dbExecute(
-          `INSERT INTO app_settings (setting_key, setting_value, updated_at, updated_by) VALUES (?, ?, ?, ?)`,
-          [k, String(v), now, req.user!.id]
-        );
+    try {
+      const { settings } = req.body || {};
+      if (!settings || typeof settings !== 'object') {
+        res.status(400).json({ success: false, message: 'รูปแบบข้อมูลตั้งค่าไม่ถูกต้อง' });
+        return;
       }
+      const now = Date.now();
+      for (const [k, v] of Object.entries(settings)) {
+        const existing = await dbQuery(
+          `SELECT setting_key FROM app_settings WHERE setting_key = ?`,
+          [k]
+        );
+        if (existing.length > 0) {
+          await dbExecute(
+            `UPDATE app_settings SET setting_value = ?, updated_at = ?, updated_by = ? WHERE setting_key = ?`,
+            [String(v), now, req.user!.id, k]
+          );
+        } else {
+          await dbExecute(
+            `INSERT INTO app_settings (setting_key, setting_value, updated_at, updated_by) VALUES (?, ?, ?, ?)`,
+            [k, String(v), now, req.user!.id]
+          );
+        }
+      }
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'MASTER_DATA_UPDATE',
+        details: `ปรับปรุงการตั้งค่าระบบและงบประมาณจัดสรร (${Object.keys(settings).join(', ')})`,
+      });
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        code: 'SETTINGS_UPDATE_FAILED',
+        message: 'ไม่สามารถบันทึกการตั้งค่าระบบได้',
+      });
     }
-    await writeAuditLog({
-      userId: req.user!.id,
-      userName: req.user!.name,
-      action: 'MASTER_DATA_UPDATE',
-      details: `ปรับปรุงการตั้งค่าระบบและงบประมาณจัดสรร (${Object.keys(settings).join(', ')})`,
-    });
-    res.json({ success: true });
   }
 );
 
@@ -3380,19 +3474,27 @@ router.get(
   requireAuth,
   requireRole(['ADMIN']),
   async (_req: Request, res: Response) => {
-    const rows = await dbQuery(`SELECT * FROM backup_history ORDER BY created_at DESC`);
-    res.json(
-      rows.map((b) => ({
-        id: b.id,
-        filename: b.filename,
-        createdAt: Number(b.created_at),
-        createdBy: b.created_by,
-        checksumSha256: b.checksum_sha256,
-        sizeBytes: Number(b.size_bytes),
-        recordCounts: b.record_counts ? JSON.parse(b.record_counts) : {},
-        notes: b.notes,
-      }))
-    );
+    try {
+      const rows = await dbQuery(`SELECT * FROM backup_history ORDER BY created_at DESC`);
+      res.json(
+        rows.map((b) => ({
+          id: b.id,
+          filename: b.filename,
+          createdAt: Number(b.created_at),
+          createdBy: b.created_by,
+          checksumSha256: b.checksum_sha256,
+          sizeBytes: Number(b.size_bytes),
+          recordCounts: safeParseJsonColumn<Record<string, number>>(b.record_counts, {}),
+          notes: b.notes,
+        }))
+      );
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        code: 'BACKUPS_FETCH_FAILED',
+        message: 'ไม่สามารถดึงรายการประวัติไฟล์สำรองข้อมูลได้',
+      });
+    }
   }
 );
 
@@ -3536,22 +3638,30 @@ router.get(
   requireAuth,
   requireRole(['ADMIN']),
   async (req: Request, res: Response) => {
-    const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [req.params.id]);
-    if (rows.length === 0) {
-      res.status(404).json({ success: false, message: 'ไม่พบประวัติไฟล์สำรองข้อมูล' });
-      return;
+    try {
+      const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [req.params.id]);
+      if (rows.length === 0) {
+        res.status(404).json({ success: false, message: 'ไม่พบประวัติไฟล์สำรองข้อมูล' });
+        return;
+      }
+      const filePath = resolveSafeBackupFilePath(rows[0].filename);
+      if (!fs.existsSync(filePath)) {
+        res.status(404).json({ success: false, message: 'ไม่พบไฟล์สำรองข้อมูลบนดิสก์เซิร์ฟเวอร์' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${path.basename(rows[0].filename)}"`
+      );
+      res.send(fs.readFileSync(filePath, 'utf8'));
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        code: 'BACKUP_DOWNLOAD_FAILED',
+        message: 'เกิดข้อผิดพลาดในการดาวน์โหลดไฟล์สำรองข้อมูล',
+      });
     }
-    const filePath = resolveSafeBackupFilePath(rows[0].filename);
-    if (!fs.existsSync(filePath)) {
-      res.status(404).json({ success: false, message: 'ไม่พบไฟล์สำรองข้อมูลบนดิสก์เซิร์ฟเวอร์' });
-      return;
-    }
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${path.basename(rows[0].filename)}"`
-    );
-    res.send(fs.readFileSync(filePath, 'utf8'));
   }
 );
 
@@ -3560,54 +3670,94 @@ router.post(
   requireAuth,
   requireRole(['ADMIN']),
   async (req: Request, res: Response) => {
-    const { payload, backupId } = req.body || {};
-    let targetEnvelope = payload;
+    try {
+      const { payload, backupId } = req.body || {};
+      let targetEnvelope = payload;
 
-    if (!targetEnvelope && backupId) {
-      const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
-      if (rows.length > 0) {
-        const filePath = resolveSafeBackupFilePath(rows[0].filename);
-        if (fs.existsSync(filePath)) {
-          targetEnvelope = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (typeof targetEnvelope === 'string') {
+        try {
+          targetEnvelope = JSON.parse(targetEnvelope);
+        } catch {
+          res.status(400).json({
+            success: false,
+            code: 'INVALID_BACKUP_JSON',
+            message: 'รูปแบบ JSON ของข้อมูลสำรองไม่ถูกต้อง (Malformed Backup JSON)',
+          });
+          return;
         }
       }
-    }
 
-    if (!targetEnvelope || !targetEnvelope.data) {
-      res.status(400).json({
-        success: false,
-        message: 'ไม่พบโครงสร้างข้อมูลสำรองที่ถูกต้อง (Missing data envelope)',
+      if (!targetEnvelope && backupId) {
+        const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
+        if (rows.length > 0) {
+          const filePath = resolveSafeBackupFilePath(rows[0].filename);
+          if (fs.existsSync(filePath)) {
+            const rawFile = fs.readFileSync(filePath, 'utf8');
+            if (!rawFile || !rawFile.trim()) {
+              res.status(400).json({
+                success: false,
+                code: 'EMPTY_BACKUP_FILE',
+                message: 'ไฟล์สำรองข้อมูลว่างเปล่า (Empty Backup File)',
+              });
+              return;
+            }
+            try {
+              targetEnvelope = JSON.parse(rawFile);
+            } catch {
+              res.status(400).json({
+                success: false,
+                code: 'INVALID_BACKUP_JSON',
+                message: 'ไฟล์สำรองข้อมูลบนดิสก์มีรูปแบบ JSON ไม่สมบูรณ์ (Malformed Backup JSON)',
+              });
+              return;
+            }
+          }
+        }
+      }
+
+      if (!targetEnvelope || typeof targetEnvelope !== 'object' || !targetEnvelope.data) {
+        res.status(400).json({
+          success: false,
+          code: 'MISSING_BACKUP_ENVELOPE',
+          message: 'ไม่พบโครงสร้างข้อมูลสำรองที่ถูกต้อง (Missing data envelope)',
+        });
+        return;
+      }
+
+      const computedHash = crypto
+        .createHash('sha256')
+        .update(JSON.stringify(targetEnvelope.data))
+        .digest('hex');
+
+      const checksumValid =
+        !targetEnvelope.checksumSha256 ||
+        targetEnvelope.checksumSha256 === computedHash;
+
+      res.json({
+        success: true,
+        schemaVersion: targetEnvelope.schemaVersion || 'legacy-1.x',
+        exportedAt: targetEnvelope.exportedAt,
+        exportedBy: targetEnvelope.exportedBy,
+        checksumValid,
+        expectedChecksum: targetEnvelope.checksumSha256 || null,
+        computedChecksum: computedHash,
+        counts: {
+          workGroups: (targetEnvelope.data.workGroups || []).length,
+          departments: (targetEnvelope.data.departments || []).length,
+          categories: (targetEnvelope.data.categories || []).length,
+          procurements: (targetEnvelope.data.procurements || []).length,
+          considerations: (targetEnvelope.data.considerations || []).length,
+          receivings: (targetEnvelope.data.receivings || []).length,
+          sequences: (targetEnvelope.data.sequences || []).length,
+        },
       });
-      return;
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        code: 'BACKUP_PREVIEW_FAILED',
+        message: 'เกิดข้อผิดพลาดในการตรวจสอบข้อมูลสำรองก่อนกู้คืน',
+      });
     }
-
-    const computedHash = crypto
-      .createHash('sha256')
-      .update(JSON.stringify(targetEnvelope.data))
-      .digest('hex');
-
-    const checksumValid =
-      !targetEnvelope.checksumSha256 ||
-      targetEnvelope.checksumSha256 === computedHash;
-
-    res.json({
-      success: true,
-      schemaVersion: targetEnvelope.schemaVersion || 'legacy-1.x',
-      exportedAt: targetEnvelope.exportedAt,
-      exportedBy: targetEnvelope.exportedBy,
-      checksumValid,
-      expectedChecksum: targetEnvelope.checksumSha256 || null,
-      computedChecksum: computedHash,
-      counts: {
-        workGroups: (targetEnvelope.data.workGroups || []).length,
-        departments: (targetEnvelope.data.departments || []).length,
-        categories: (targetEnvelope.data.categories || []).length,
-        procurements: (targetEnvelope.data.procurements || []).length,
-        considerations: (targetEnvelope.data.considerations || []).length,
-        receivings: (targetEnvelope.data.receivings || []).length,
-        sequences: (targetEnvelope.data.sequences || []).length,
-      },
-    });
   }
 );
 
@@ -3619,19 +3769,51 @@ router.post(
     const { payload, backupId } = req.body || {};
     let targetEnvelope = payload;
 
-    if (!targetEnvelope && backupId) {
-      const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
-      if (rows.length > 0) {
-        const filePath = resolveSafeBackupFilePath(rows[0].filename);
-        if (fs.existsSync(filePath)) {
-          targetEnvelope = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-        }
+    if (typeof targetEnvelope === 'string') {
+      try {
+        targetEnvelope = JSON.parse(targetEnvelope);
+      } catch {
+        res.status(400).json({
+          success: false,
+          code: 'INVALID_BACKUP_JSON',
+          message: 'รูปแบบ JSON ของข้อมูลสำรองไม่ถูกต้อง (Malformed Backup JSON)',
+        });
+        return;
       }
     }
 
-    if (!targetEnvelope || !targetEnvelope.data) {
+    if (!targetEnvelope && backupId) {
+      try {
+        const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
+        if (rows.length > 0) {
+          const filePath = resolveSafeBackupFilePath(rows[0].filename);
+          if (fs.existsSync(filePath)) {
+            const rawFile = fs.readFileSync(filePath, 'utf8');
+            if (!rawFile || !rawFile.trim()) {
+              res.status(400).json({
+                success: false,
+                code: 'EMPTY_BACKUP_FILE',
+                message: 'ไฟล์สำรองข้อมูลว่างเปล่า (Empty Backup File)',
+              });
+              return;
+            }
+            targetEnvelope = JSON.parse(rawFile);
+          }
+        }
+      } catch {
+        res.status(400).json({
+          success: false,
+          code: 'INVALID_BACKUP_JSON',
+          message: 'ไฟล์สำรองข้อมูลบนดิสก์มีรูปแบบ JSON ไม่สมบูรณ์ (Malformed Backup JSON)',
+        });
+        return;
+      }
+    }
+
+    if (!targetEnvelope || typeof targetEnvelope !== 'object' || !targetEnvelope.data) {
       res.status(400).json({
         success: false,
+        code: 'MISSING_BACKUP_ENVELOPE',
         message: 'ไม่พบข้อมูลสำรองที่ต้องการกู้คืน',
       });
       return;

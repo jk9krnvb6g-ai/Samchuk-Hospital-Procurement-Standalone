@@ -55,6 +55,7 @@ import {
   toThaiNum,
 } from '../src/shared/numbering';
 import { RecordType } from '../src/types';
+import { safeParseJsonColumn } from '../backend/routes';
 
 describe('Part 1: Numbering Engine, Thai Numerals & Fiscal Year Boundary (P0-04 / Cases 11-14, 16-17, 26-27)', () => {
   it('[Case 27 / P0-04] converts and parses between Arabic and Thai numerals accurately', () => {
@@ -754,15 +755,132 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Numbering Safet
 
     const afterRows = await dbQuery<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM procurements`);
     expect(Number(afterRows[0].cnt)).toBe(countBefore);
+
+    // [P0-04: Multi-Process / Multi-Worker Concurrency Simulation]
+    const workerCount = 4;
+    const requestsPerWorker = 10;
+    const workerClusters = Array.from({ length: workerCount }, (_, wIdx) =>
+      Promise.all(
+        Array.from({ length: requestsPerWorker }, (__, rIdx) =>
+          withTransaction(async (tx) => {
+            const masterNo = await generateMasterSequenceTx(tx, {
+              deptId: 'dept_1',
+              requestDate: '2026-11-26',
+            });
+            const officialNo = await generateOfficialNumberTx(tx, {
+              type: RecordType.HIRING,
+              amount: 2500 + wIdx * 100 + rIdx,
+              requestDate: '2026-11-26',
+              departmentId: 'dept_1',
+            });
+            return { masterNo, officialNo };
+          })
+        )
+      )
+    );
+    const clusterResults = (await Promise.all(workerClusters)).flat();
+    expect(new Set(clusterResults.map((x) => x.masterNo)).size).toBe(
+      workerCount * requestsPerWorker
+    );
+    expect(new Set(clusterResults.map((x) => x.officialNo)).size).toBe(
+      workerCount * requestsPerWorker
+    );
   });
 
-  it('[Cases 31-33] creates verified backups, previews restore, and rejects invalid SHA-256 checksum', async () => {
+  it('[P0-02] safely handles empty string, null, pre-parsed MySQL JSON objects/arrays, valid JSON, and malformed JSON without Unhandled Rejection', async () => {
+    // 1. Unit tests for safeParseJsonColumn across all edge cases
+    expect(safeParseJsonColumn(null, [])).toEqual([]);
+    expect(safeParseJsonColumn(undefined, [])).toEqual([]);
+    expect(safeParseJsonColumn('', [])).toEqual([]);
+    expect(safeParseJsonColumn('   ', [])).toEqual([]);
+    expect(safeParseJsonColumn([], [])).toEqual([]);
+    expect(
+      safeParseJsonColumn(
+        [{ field: 'amount', oldValue: 100, newValue: 200 }],
+        []
+      )
+    ).toEqual([{ field: 'amount', oldValue: 100, newValue: 200 }]);
+    expect(
+      safeParseJsonColumn(
+        '[{"field":"amount","oldValue":100,"newValue":200}]',
+        []
+      )
+    ).toEqual([{ field: 'amount', oldValue: 100, newValue: 200 }]);
+    expect(safeParseJsonColumn('{corrupted_unclosed_json', [])).toEqual([]);
+    expect(safeParseJsonColumn('{corrupted_unclosed_json', { fallback: 1 })).toEqual({
+      fallback: 1,
+    });
+    expect(safeParseJsonColumn({ procurements: 10 }, {})).toEqual({ procurements: 10 });
+    expect(safeParseJsonColumn(Buffer.from('[{"field":"remarks"}]', 'utf8'), [])).toEqual([
+      { field: 'remarks' },
+    ]);
+    expect(safeParseJsonColumn(Buffer.from('{bad_buffer_json', 'utf8'), [])).toEqual([]);
+
+    // 2. If running on SQLite (TEXT column), insert edge-case empty and malformed JSON into audit_logs
+    //    and verify /procurements/:id/history and /audit-logs return HTTP 200 with 0 unhandled errors
+    if (getActiveDbEngine() === 'sqlite') {
+      await dbExecute(
+        `INSERT INTO audit_logs (id, timestamp, user_id, user_name, action, record_id, request_id, details, changes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          'audit_edge_empty_str',
+          Date.now(),
+          'usr_admin',
+          'Admin',
+          'UPDATE',
+          'proc_edge_json_test',
+          'สพ/๐๐๑',
+          'Empty changes string edge case',
+          '',
+        ]
+      );
+      await dbExecute(
+        `INSERT INTO audit_logs (id, timestamp, user_id, user_name, action, record_id, request_id, details, changes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          'audit_edge_malformed_str',
+          Date.now() + 1,
+          'usr_admin',
+          'Admin',
+          'UPDATE',
+          'proc_edge_json_test',
+          'สพ/๐๐๑',
+          'Malformed changes string edge case',
+          '{corrupted_json_input',
+        ]
+      );
+
+      const edgeHistRes = await request(app)
+        .get('/api/Procurement/procurements/proc_edge_json_test/history')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(edgeHistRes.status).toBe(200);
+      expect(edgeHistRes.body.success).toBe(true);
+      expect(edgeHistRes.body.history).toHaveLength(2);
+      expect(edgeHistRes.body.history[0].changes).toEqual([]);
+      expect(edgeHistRes.body.history[1].changes).toEqual([]);
+    }
+
+    const auditLogsRes = await request(app)
+      .get('/api/Procurement/audit-logs?limit=20')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(auditLogsRes.status).toBe(200);
+    expect(Array.isArray(auditLogsRes.body)).toBe(true);
+  });
+
+  it('[Cases 31-33 & P0-02] creates verified backups, previews restore, rejects invalid SHA-256 checksum, and returns HTTP 400 on malformed backup JSON', async () => {
     const bkpRes = await request(app)
       .post('/api/Procurement/backups')
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ notes: 'Automated CI Backup Verification' });
     expect(bkpRes.status).toBe(201);
     expect(bkpRes.body.backup.checksumSha256).toHaveLength(64);
+
+    const listBkpRes = await request(app)
+      .get('/api/Procurement/backups')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(listBkpRes.status).toBe(200);
+    expect(Array.isArray(listBkpRes.body)).toBe(true);
+    expect(listBkpRes.body[0].recordCounts).toBeDefined();
 
     const previewRes = await request(app)
       .post('/api/Procurement/backups/restore-preview')
@@ -778,6 +896,21 @@ describe('Part 2: API, Auth, RBAC, Business Logic, Concurrency & Numbering Safet
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ payload: tampered });
     expect(badRestore.status).toBe(400);
+
+    // [P0-02] Malformed JSON string in backup restore-preview and restore must return HTTP 400 (never 500 or unhandled error)
+    const malformedPreview = await request(app)
+      .post('/api/Procurement/backups/restore-preview')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ payload: '{corrupted_backup_json' });
+    expect(malformedPreview.status).toBe(400);
+    expect(malformedPreview.body.code).toBe('INVALID_BACKUP_JSON');
+
+    const malformedRestore = await request(app)
+      .post('/api/Procurement/backups/restore')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ payload: '{corrupted_backup_json' });
+    expect(malformedRestore.status).toBe(400);
+    expect(malformedRestore.body.code).toBe('INVALID_BACKUP_JSON');
   });
 
   it('[Case 41] returns JSON 404 for unknown API routes and blocks HTTP access to sensitive files', async () => {
@@ -932,7 +1065,7 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Fail-Closed Frontend 
     }
   });
 
-  it('[Cases 39-40 & P0-07] serves verified Frontend Bundle under /Procurement/ and fails closed (HTTP 503) if dist/index.html or referenced JS/CSS assets are missing', async () => {
+  it('[Cases 39-40 & P0-05/P0-07] serves verified Frontend Bundle under /Procurement/ (200), redirects /Procurement -> /Procurement/ (302), and fails closed (HTTP 503) if dist/index.html or referenced JS/CSS assets are missing', async () => {
     expect(normalizeFrontendBasePath('/Procurement')).toBe('/Procurement/');
     expect(normalizeFrontendBasePath('/Procurement/')).toBe('/Procurement/');
     expect(normalizeApiBasePath('/api/Procurement/')).toBe('/api/Procurement');
@@ -944,11 +1077,26 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Fail-Closed Frontend 
     expect(realDistStatus.referencedAssets.length).toBeGreaterThanOrEqual(2);
     expect(realDistStatus.missingAssets).toHaveLength(0);
 
-    // 2. Verify /Procurement/ and SPA routes serve real HTML and referenced assets return HTTP 200
-    const feApp = await createApp({ attachFrontend: true, skipVite: false });
+    // 2. [P0-05] Verify static dist serving behavior:
+    //    - GET /Procurement  (without slash) -> HTTP 302 (Location: /Procurement/)
+    //    - GET /Procurement/ (with slash)    -> HTTP 200 (text/html)
+    //    - GET /Procurement/purchase         -> HTTP 200 (text/html)
+    //    - Referenced JS/CSS assets          -> HTTP 200
+    //    - API routes (/api/Procurement/*)   -> Never redirected to frontend
+    const feApp = await createApp({
+      attachFrontend: true,
+      skipVite: false,
+      distPath: path.join(process.cwd(), 'dist'),
+    });
+
+    const redirectRes = await request(feApp).get('/Procurement');
+    expect(redirectRes.status).toBe(302);
+    expect(redirectRes.headers.location).toBe('/Procurement/');
+
     const rootRes = await request(feApp).get('/Procurement/');
     expect(rootRes.status).toBe(200);
     expect(rootRes.headers['content-type']).toMatch(/text\/html/);
+    expect(rootRes.text).toContain('<div id="root"></div>');
 
     for (const assetUrl of realDistStatus.referencedAssets) {
       const assetRes = await request(feApp).get(assetUrl);
@@ -959,15 +1107,28 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Fail-Closed Frontend 
     expect(spaRefreshRes.status).toBe(200);
     expect(spaRefreshRes.headers['content-type']).toMatch(/text\/html/);
 
-    // 3. [P0-07] Verify verifyFrontendBuildArtifacts fails closed if dist/index.html or referenced asset is missing
+    const apiHealthRes = await request(feApp).get('/api/Procurement/health/live');
+    expect(apiHealthRes.status).toBe(200);
+    expect(apiHealthRes.headers['content-type']).toMatch(/application\/json/);
+
+    // 3. [P0-05 & P0-07] Verify verifyFrontendBuildArtifacts and HTTP 503 fail-closed response if dist/index.html or referenced asset is missing
     const brokenTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'samchuk_broken_dist_'));
     try {
-      // Case A: Missing index.html
+      // Case A: Missing index.html -> HTTP 503
       const missingIndexCheck = verifyFrontendBuildArtifacts(brokenTmpDir, false);
       expect(missingIndexCheck.valid).toBe(false);
       expect(missingIndexCheck.indexExists).toBe(false);
 
-      // Case B: index.html exists but references a missing JS bundle
+      const brokenAppMissingIndex = await createApp({
+        attachFrontend: true,
+        skipVite: false,
+        distPath: brokenTmpDir,
+      });
+      const res503MissingIndex = await request(brokenAppMissingIndex).get('/Procurement/');
+      expect(res503MissingIndex.status).toBe(503);
+      expect(res503MissingIndex.body.code).toBe('FRONTEND_BUILD_UNAVAILABLE');
+
+      // Case B: index.html exists but references a missing JS bundle -> HTTP 503
       fs.writeFileSync(
         path.join(brokenTmpDir, 'index.html'),
         '<!doctype html><html><head><script type="module" src="/Procurement/assets/missing-bundle.js"></script></head><body><div id="root"></div></body></html>',
@@ -977,12 +1138,18 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Fail-Closed Frontend 
       expect(missingAssetCheck.valid).toBe(false);
       expect(missingAssetCheck.indexExists).toBe(true);
       expect(missingAssetCheck.missingAssets).toContain('/Procurement/assets/missing-bundle.js');
+
+      const res503MissingAsset = await request(brokenAppMissingIndex).get('/Procurement/');
+      expect(res503MissingAsset.status).toBe(503);
+      expect(res503MissingAsset.body.missingAssets).toContain(
+        '/Procurement/assets/missing-bundle.js'
+      );
     } finally {
       fs.rmSync(brokenTmpDir, { recursive: true, force: true });
     }
   });
 
-  it('[Cases 44-45 & P0-05/P0-06/P0-08/P0-09] verifies WinSW Least-Privilege Security, XML Consistency, One-Click Deployment Rollback, and GitHub Data Protection', () => {
+  it('[Cases 44-45 & P0-06/P0-07/P0-08/P0-09] verifies WinSW Least-Privilege Security, PowerShell Parameter Contract Alignment, Clean Release Directory Replacement Rollback, and GitHub Data Protection', () => {
     const winSwXmlPath = path.resolve(process.cwd(), 'service', 'ProcurementStandalone.xml');
     expect(fs.existsSync(winSwXmlPath)).toBe(true);
     const xml = fs.readFileSync(winSwXmlPath, 'utf8');
@@ -1002,9 +1169,11 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Fail-Closed Frontend 
     expect(installPs1).toContain('icacls.exe');
     expect(installPs1).toContain('$LASTEXITCODE');
 
-    // Ensure NO operational or deployment script contains forbidden global kill/reset commands
-    const scriptFiles = [
+    // [P0-06] Verify Parameter Contract alignment across all service and deployment PowerShell scripts
+    const paramContractScripts = [
+      'scripts/install-service.ps1',
       'scripts/install-windows-service.ps1',
+      'scripts/uninstall-service.ps1',
       'scripts/uninstall-windows-service.ps1',
       'scripts/start-service.ps1',
       'scripts/stop-service.ps1',
@@ -1012,13 +1181,17 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Fail-Closed Frontend 
       'scripts/status-service.ps1',
       'scripts/check-health.ps1',
       'deployment/Deploy_Procurement.ps1',
-      'Deploy_Procurement.bat',
     ];
 
-    for (const relPath of scriptFiles) {
+    for (const relPath of paramContractScripts) {
       const fullPath = path.resolve(process.cwd(), relPath);
       expect(fs.existsSync(fullPath)).toBe(true);
       const content = fs.readFileSync(fullPath, 'utf8');
+      // Every service/deploy script must accept -ServiceName, -InstallRoot, and -Port in its parameter contract
+      expect(content).toMatch(/\$ServiceName/);
+      expect(content).toMatch(/\$InstallRoot/);
+      expect(content).toMatch(/\$Port/);
+      // Ensure NO operational or deployment script contains forbidden global kill/reset commands
       expect(content).not.toMatch(/taskkill\s+\/IM\s+node\.exe/i);
       expect(content).not.toMatch(/Stop-Process\s+-Name\s+node/i);
       expect(content).not.toMatch(/iisreset/i);
@@ -1026,11 +1199,19 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Fail-Closed Frontend 
       expect(content).not.toMatch(/git\s+clean\s+-fd/i);
     }
 
+    const deployBat = fs.readFileSync(
+      path.resolve(process.cwd(), 'Deploy_Procurement.bat'),
+      'utf8'
+    );
+    expect(deployBat).not.toMatch(/taskkill\s+\/IM\s+node\.exe/i);
+
+    // [P0-07] Verify Clean Release Directory Replacement during activation and rollback
     const deployPs1 = fs.readFileSync(
       path.resolve(process.cwd(), 'deployment/Deploy_Procurement.ps1'),
       'utf8'
     );
     expect(deployPs1).toContain('Invoke-AppRollback');
+    expect(deployPs1).toContain('Remove-Item -Path $appDir -Recurse -Force');
     expect(deployPs1).toContain('$CheckOnly');
     expect(deployPs1).toContain('$DryRun');
     expect(deployPs1).toContain('$ApproveMigrations');

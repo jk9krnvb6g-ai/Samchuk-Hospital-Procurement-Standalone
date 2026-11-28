@@ -21,7 +21,7 @@
  *    - ไม่ลดค่า `current_seq` และไม่นำเลขทะเบียนที่ถูกลบกลับมาใช้ซ้ำ (No Deleted Number Reuse)
  */
 
-import Database from 'better-sqlite3';
+import type BetterSqlite3 from 'better-sqlite3';
 import mysql from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
@@ -332,9 +332,33 @@ class AsyncMutex {
   }
 }
 
-const txMutex = new AsyncMutex();
+class AsyncSemaphore {
+  private active = 0;
+  private waitQueue: Array<() => void> = [];
 
-let sqliteDb: Database.Database | null = null;
+  constructor(private readonly maxConcurrency: number) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.maxConcurrency) {
+      await new Promise<void>((resolve) => this.waitQueue.push(resolve));
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active -= 1;
+      const next = this.waitQueue.shift();
+      if (next) next();
+    }
+  }
+}
+
+const txMutex = new AsyncMutex();
+const mysqlTxSemaphore = new AsyncSemaphore(15);
+const initializedSequenceScopes = new Set<string>();
+const sequenceInitInFlight = new Map<string, Promise<void>>();
+
+let sqliteDb: BetterSqlite3.Database | null = null;
 let mysqlPool: mysql.Pool | null = null;
 let activeEngine: 'mysql' | 'sqlite' = 'sqlite';
 let dbInitialized = false;
@@ -827,8 +851,9 @@ export async function connectDatabaseOnly(customSqlitePath?: string): Promise<'m
         password: process.env.PROCUREMENT_DB_PASSWORD || '',
         database: process.env.PROCUREMENT_DB_NAME || 'procurement_standalone_test',
         waitForConnections: true,
-        connectionLimit: Number(process.env.PROCUREMENT_DB_POOL_LIMIT || process.env.PROCUREMENT_DB_CONNECTION_LIMIT || 10),
-        connectTimeout: Number(process.env.PROCUREMENT_DB_CONNECT_TIMEOUT_MS || 10000),
+        connectionLimit: Number(process.env.PROCUREMENT_DB_POOL_LIMIT || process.env.PROCUREMENT_DB_CONNECTION_LIMIT || 25),
+        queueLimit: 0,
+        connectTimeout: Number(process.env.PROCUREMENT_DB_CONNECT_TIMEOUT_MS || 15000),
         charset: 'utf8mb4',
         decimalNumbers: false,
       });
@@ -882,7 +907,9 @@ export async function connectDatabaseOnly(customSqlitePath?: string): Promise<'m
     }
   }
 
-  sqliteDb = new Database(dbFilePath);
+  // Lazy-load better-sqlite3 native module ONLY when SQLite engine is explicitly used in dev/test (P0-01)
+  const { default: SqliteDatabase } = await import('better-sqlite3');
+  sqliteDb = new SqliteDatabase(dbFilePath);
   sqliteDb.pragma('journal_mode = WAL');
   sqliteDb.pragma('foreign_keys = ON');
   sqliteDb.pragma('busy_timeout = 5000');
@@ -946,6 +973,8 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
  * ปิดการเชื่อมต่อฐานข้อมูลอย่างปลอดภัยเมื่อหยุดบริการ (Graceful Shutdown)
  */
 export async function closeDatabase(): Promise<void> {
+  initializedSequenceScopes.clear();
+  sequenceInitInFlight.clear();
   if (mysqlPool) {
     try {
       await mysqlPool.end();
@@ -972,6 +1001,8 @@ export async function resetTestDatabase(sqlitePath = ':memory:'): Promise<void> 
   if (process.env.NODE_ENV === 'production') {
     throw new Error('[FAIL-CLOSED] resetTestDatabase is forbidden in production.');
   }
+  initializedSequenceScopes.clear();
+  sequenceInitInFlight.clear();
 
   const requestedEngine = (process.env.PROCUREMENT_DB_ENGINE || '').toLowerCase();
   if (requestedEngine === 'mysql' && process.env.PROCUREMENT_DB_HOST) {
@@ -999,6 +1030,8 @@ export async function resetTestDatabase(sqlitePath = ':memory:'): Promise<void> 
     for (const tbl of tablesToClear) {
       await dbExecute(`DELETE FROM ${tbl}`);
     }
+    initializedSequenceScopes.clear();
+    sequenceInitInFlight.clear();
 
     const compat = await validateDatabaseCompatibility();
     if (!compat.compatible) {
@@ -1063,52 +1096,103 @@ export function isTransientLockError(err: any): boolean {
  * - บน SQLite: ใช้ `BEGIN IMMEDIATE TRANSACTION` ร่วมกับ `txMutex`
  */
 export async function withTransaction<T>(
-  fn: (tx: DbTransaction) => Promise<T>
+  fn: (tx: DbTransaction) => Promise<T>,
+  meta?: { correlationId?: string; operation?: string }
 ): Promise<T> {
   if (!dbInitialized) {
     await initDatabase();
   }
 
+  const correlationId = meta?.correlationId || `tx_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const txStartMs = Date.now();
+
   if (activeEngine === 'mysql' && mysqlPool) {
-    const maxAttempts = 5;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const conn = await mysqlPool.getConnection();
-      try {
-        await conn.beginTransaction();
-        const tx: DbTransaction = {
-          query: async <R = DbRow>(sql: string, params: any[] = []) => {
-            const [rows] = await conn.query(sql, params);
-            return rows as R[];
-          },
-          execute: async (sql: string, params: any[] = []) => {
-            const [res]: any = await conn.execute(sql, params);
-            return { affectedRows: res?.affectedRows ?? 0 };
-          },
-        };
-        const result = await fn(tx);
-        await conn.commit();
-        return result;
-      } catch (err: any) {
+    return mysqlTxSemaphore.run(async () => {
+      const maxAttempts = 15;
+      let deadlockRetryCount = 0;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const attemptStartMs = Date.now();
+        const conn = await mysqlPool!.getConnection();
+        let connStatus = 'acquired';
         try {
-          await conn.rollback();
-        } catch {
-          // ignore rollback error
+          await conn.beginTransaction();
+          connStatus = 'in_transaction';
+          const tx: DbTransaction = {
+            query: async <R = DbRow>(sql: string, params: any[] = []) => {
+              const [rows] = await conn.query(sql, params);
+              return rows as R[];
+            },
+            execute: async (sql: string, params: any[] = []) => {
+              const [res]: any = await conn.execute(sql, params);
+              return { affectedRows: res?.affectedRows ?? 0 };
+            },
+          };
+          const result = await fn(tx);
+          await conn.commit();
+          connStatus = 'committed';
+          if (deadlockRetryCount > 0) {
+            logger.info('MySQL transaction succeeded after deadlock retry', {
+              correlationId,
+              operation: meta?.operation || 'withTransaction',
+              attempt,
+              deadlockRetryCount,
+              connectionStatus: connStatus,
+              durationMs: Date.now() - txStartMs,
+            });
+          }
+          return result;
+        } catch (err: any) {
+          try {
+            await conn.rollback();
+            connStatus = 'rolled_back';
+          } catch {
+            connStatus = 'rollback_failed';
+          }
+          const isTransient = isTransientLockError(err);
+          if (attempt < maxAttempts && isTransient) {
+            deadlockRetryCount += 1;
+            const backoffMs = Math.min(15 * attempt + Math.floor(Math.random() * 35), 250);
+            logger.warn('Transient MySQL lock/deadlock detected; retrying entire transaction', {
+              correlationId,
+              operation: meta?.operation || 'withTransaction',
+              dbErrorCode: err?.code || String(err?.errno || 'UNKNOWN'),
+              sqlState: err?.sqlState || 'N/A',
+              attempt,
+              deadlockRetryCount,
+              connectionStatus: connStatus,
+              attemptDurationMs: Date.now() - attemptStartMs,
+              totalDurationMs: Date.now() - txStartMs,
+              backoffMs,
+            });
+            await new Promise((r) => setTimeout(r, backoffMs));
+            continue;
+          }
+          if (isTransient || err?.code || err?.sqlState) {
+            logger.error('MySQL transaction failed', {
+              correlationId,
+              operation: meta?.operation || 'withTransaction',
+              dbErrorCode: err?.code || String(err?.errno || 'UNKNOWN'),
+              sqlState: err?.sqlState || 'N/A',
+              attempt,
+              deadlockRetryCount,
+              connectionStatus: connStatus,
+              durationMs: Date.now() - txStartMs,
+            });
+          }
+          throw err;
+        } finally {
+          conn.release();
         }
-        if (attempt < maxAttempts && isTransientLockError(err)) {
-          const backoffMs = 20 * attempt + Math.floor(Math.random() * 25);
-          await new Promise((r) => setTimeout(r, backoffMs));
-          continue;
-        }
-        throw err;
-      } finally {
-        conn.release();
       }
-    }
+      throw new Error('MySQL transaction retry limit exceeded');
+    });
   }
 
   return txMutex.runExclusive(async () => {
     if (!sqliteDb) throw new Error('SQLite database not initialized');
-    const maxAttempts = 5;
+    const maxAttempts = 15;
+    let deadlockRetryCount = 0;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       sqliteDb.exec('BEGIN IMMEDIATE TRANSACTION');
       try {
@@ -1131,7 +1215,15 @@ export async function withTransaction<T>(
           sqliteDb.exec('ROLLBACK');
         }
         if (attempt < maxAttempts && isTransientLockError(err)) {
+          deadlockRetryCount += 1;
           const backoffMs = 10 * attempt;
+          logger.warn('Transient SQLite lock detected; retrying entire transaction', {
+            correlationId,
+            dbErrorCode: err?.code || 'SQLITE_BUSY',
+            attempt,
+            deadlockRetryCount,
+            durationMs: Date.now() - txStartMs,
+          });
           await new Promise((r) => setTimeout(r, backoffMs));
           continue;
         }
@@ -1456,6 +1548,59 @@ export async function runSafeMigrations(options?: { approved?: boolean }): Promi
 }
 
 /**
+ * สร้างแถวเริ่มต้นใน document_sequences แบบ Auto-Commit บน MySQL Pool ก่อนที่ Transaction จะสั่ง SELECT ... FOR UPDATE
+ * เพื่อรับประกันว่าแถว (scope_type, fiscal_year, scope_key) มีอยู่จริงและถูก Commit แล้วเสมอ
+ * ทำให้คำสั่ง SELECT ... FOR UPDATE บน MySQL InnoDB ใช้ Exclusive Record-Only Lock (LOCK_X | LOCK_REC_NOT_GAP)
+ * โดยไม่เกิด Gap Lock Deadlock เมื่อเริ่มต้นปีงบประมาณใหม่ และไม่เกิด S-to-X Lock Upgrade Deadlock (P0-04)
+ */
+async function ensureSequenceRowCommitted(
+  scopeType: string,
+  fiscalYear: number,
+  scopeKey: string,
+  now: number
+): Promise<void> {
+  if (activeEngine !== 'mysql' || !mysqlPool) {
+    return;
+  }
+  const cacheKey = `${scopeType}:${fiscalYear}:${scopeKey}`;
+  if (initializedSequenceScopes.has(cacheKey)) {
+    return;
+  }
+  const existingPromise = sequenceInitInFlight.get(cacheKey);
+  if (existingPromise) {
+    await existingPromise;
+    return;
+  }
+
+  const initPromise = (async () => {
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      try {
+        await mysqlPool!.execute(
+          `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
+           VALUES (?, ?, ?, 0, ?)`,
+          [scopeType, fiscalYear, scopeKey, now]
+        );
+        initializedSequenceScopes.add(cacheKey);
+        return;
+      } catch (err: any) {
+        if (attempt < 5 && isTransientLockError(err)) {
+          await new Promise((r) => setTimeout(r, 10 * attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+  })();
+
+  sequenceInitInFlight.set(cacheKey, initPromise);
+  try {
+    await initPromise;
+  } finally {
+    sequenceInitInFlight.delete(cacheKey);
+  }
+}
+
+/**
  * ฟังก์ชันออกเลข Unified Master Sequence (เลขไทย) ภายใน Transaction
  * ใช้สำหรับออกเลข 3 ขั้นตอนที่ใช้ตัวนับชุดเดียวกันในแต่ละฝ่าย/งาน และปีงบประมาณ:
  *   1. เลขที่คำขอ / กำหนดขอบเขตงาน (`request_id`)
@@ -1463,8 +1608,8 @@ export async function runSafeMigrations(options?: { approved?: boolean }): Promi
  *   3. เลขที่ผลพิจารณา/ตรวจรับพัสดุ (`delivery_note_no`)
  *
  * ความปลอดภัยระดับ Database Concurrency บน MySQL:
- *   - สร้างแถวเริ่มต้นด้วย `INSERT IGNORE INTO document_sequences` ก่อนเสมอ
- *   - ล็อกแถวด้วย `SELECT current_seq ... FOR UPDATE`
+ *   - เตรียมแถวเริ่มต้นผ่าน `ensureSequenceRowCommitted` แบบ Auto-Commit หากยังไม่เคยมีแถวของปีงบประมาณนี้
+ *   - ล็อกแถวด้วย `SELECT current_seq ... FOR UPDATE` (`LOCK_X | LOCK_REC_NOT_GAP`)
  *   - คำนวณ `nextSeq = Math.max(maxNum, storedSeq) + 1` (ไม่ลดค่า current_seq และไม่นำเลขที่ลบแล้วกลับมาใช้ซ้ำ)
  */
 export async function generateMasterSequenceTx(
@@ -1498,20 +1643,28 @@ export async function generateMasterSequenceTx(
   const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
   const now = Date.now();
 
-  // 1. สร้างแถวเริ่มต้นใน document_sequences แบบ Atomic (หากยังไม่มีแถวสำหรับปีงบประมาณและคำนำหน้านี้)
-  // เพื่อให้คำสั่ง SELECT ... FOR UPDATE ด้านล่างสามารถล็อกแถวจริงบน MySQL ได้ทันทีโดยไม่เกิด Gap Lock Deadlock
-  await tx.execute(
-    `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
-     VALUES ('MASTER_SEQ', ?, ?, 0, ?)`,
-    [fy, formattedPrefix, now]
-  );
+  await ensureSequenceRowCommitted('MASTER_SEQ', fy, formattedPrefix, now);
 
-  // 2. ล็อกแถวลำดับเลขในระดับฐานข้อมูล (Row-Level Exclusive Lock)
-  const seqRows = await tx.query<{ current_seq: number }>(
+  // 1. ล็อกแถวลำดับเลขในระดับฐานข้อมูล (Row-Level Exclusive Lock) ก่อนเป็นอันดับแรก
+  let seqRows = await tx.query<{ current_seq: number }>(
     `SELECT current_seq FROM document_sequences
      WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
     [fy, formattedPrefix]
   );
+
+  // 2. เฉพาะกรณีที่ยังไม่มีแถว (เช่น บน SQLite หรือเพิ่งถูกลบ) จึงสร้างแถวเริ่มต้นแล้วล็อกซ้ำ
+  if (seqRows.length === 0) {
+    await tx.execute(
+      `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
+       VALUES ('MASTER_SEQ', ?, ?, 0, ?)`,
+      [fy, formattedPrefix, now]
+    );
+    seqRows = await tx.query<{ current_seq: number }>(
+      `SELECT current_seq FROM document_sequences
+       WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
+      [fy, formattedPrefix]
+    );
+  }
 
   const pattern = `${prefix}%`;
 
@@ -1577,7 +1730,8 @@ export async function generateMasterSequenceTx(
 
 /**
  * ฟังก์ชันออกเลขทะเบียนสั่งซื้อ (PO) / สั่งจ้าง (HO) / เลขอ้างอิง (OTHER) ภายใน Transaction
- * - สร้างแถวลำดับเริ่มต้นด้วย `INSERT IGNORE INTO document_sequences` ก่อนสั่ง `SELECT ... FOR UPDATE`
+ * - เตรียมแถวเริ่มต้นผ่าน `ensureSequenceRowCommitted` แบบ Auto-Commit
+ * - ล็อกแถวลำดับเลขด้วย `SELECT ... FOR UPDATE` ก่อนเพื่อหลีกเลี่ยง S-to-X Lock Upgrade Deadlock บน MySQL InnoDB
  * - ป้องกันเลขซ้ำในระดับฐานข้อมูล MySQL แม้มีการส่งคำขอพร้อมกัน 100 รายการ
  */
 export async function generateOfficialNumberTx(
@@ -1617,19 +1771,28 @@ export async function generateOfficialNumberTx(
   const scopeKey = `${wgId}:${resolvedPrefix}`;
   const now = Date.now();
 
-  // 1. สร้างแถวลำดับเริ่มต้นแบบ Atomic หากยังไม่มีแถวใน document_sequences
-  await tx.execute(
-    `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
-     VALUES (?, ?, ?, 0, ?)`,
-    [scopeType, fy, scopeKey, now]
-  );
+  await ensureSequenceRowCommitted(scopeType, fy, scopeKey, now);
 
-  // 2. ล็อกแถวลำดับเลขด้วย SELECT ... FOR UPDATE
-  const seqRows = await tx.query<{ current_seq: number }>(
+  // 1. ล็อกแถวลำดับเลขด้วย SELECT ... FOR UPDATE ก่อน (ป้องกัน S-to-X Lock Upgrade Deadlock บน MySQL InnoDB)
+  let seqRows = await tx.query<{ current_seq: number }>(
     `SELECT current_seq FROM document_sequences
      WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
     [scopeType, fy, scopeKey]
   );
+
+  // 2. เฉพาะเมื่อยังไม่มีแถวจึงรัน INSERT IGNORE แล้วล็อกแถวด้วย SELECT ... FOR UPDATE
+  if (seqRows.length === 0) {
+    await tx.execute(
+      `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
+       VALUES (?, ?, ?, 0, ?)`,
+      [scopeType, fy, scopeKey, now]
+    );
+    seqRows = await tx.query<{ current_seq: number }>(
+      `SELECT current_seq FROM document_sequences
+       WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
+      [scopeType, fy, scopeKey]
+    );
+  }
 
   // 3. ตรวจสอบเลขลำดับสูงสุดที่มีอยู่ในตาราง procurements
   const existingRows = await tx.query<{ official_number: string }>(
