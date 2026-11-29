@@ -1425,6 +1425,39 @@ describe('Part 4: Legacy 8-Table Schema Compatibility & Fail-Closed Core Integri
       expect(items[0].consideration?.considerationNumber).toBe('สพ ๐๐๓๓.๐๖/๑/๒/๑๑');
       expect(items[0].receiving?.deliveryNoteNo).toBe('สพ ๐๐๓๓.๐๖/๑/๒/๑๒');
 
+      // 7b. Verify General Dashboard (/dashboard/summary) and Executive Dashboard (/dashboard/executive)
+      //     return HTTP 200 on the 8-table Legacy Schema (without app_settings table) and allocatedBudget is null
+      const legacyAdminToken = loginAdmin.body.token;
+      const summaryLegacyRes = await request(legacyApp)
+        .get('/api/Procurement/dashboard/summary?fiscalYear=2570')
+        .set('Authorization', `Bearer ${legacyOfficerToken}`);
+      expect(summaryLegacyRes.status).toBe(200);
+      expect(summaryLegacyRes.body.fiscalYear).toBe(2570);
+      expect(summaryLegacyRes.body.totals.allCount).toBe(1);
+      expect(summaryLegacyRes.body.totals.knownAmountTotal).toBe('12500.50');
+
+      const execLegacyAllRes = await request(legacyApp)
+        .get('/api/Procurement/dashboard/executive?fiscalYear=2570&quarter=ALL')
+        .set('Authorization', `Bearer ${legacyAdminToken}`);
+      expect(execLegacyAllRes.status).toBe(200);
+      expect(execLegacyAllRes.body.fiscalYear).toBe(2570);
+      expect(execLegacyAllRes.body.quarter).toBe('ALL');
+      expect(execLegacyAllRes.body.allocatedBudget).toBeNull();
+      expect(execLegacyAllRes.body.kpis.totalRecords).toBe(1);
+      expect(execLegacyAllRes.body.kpis.totalCommittedAmount).toBe('12500.50');
+      expect(execLegacyAllRes.body.kpis.poAmount).toBe('12500.50');
+      expect(execLegacyAllRes.body.quarterlyMatrix).toHaveLength(4);
+      expect(execLegacyAllRes.body.quarterlyMatrix[0].quarter).toBe('Q1');
+      expect(execLegacyAllRes.body.quarterlyMatrix[0].count).toBe(1);
+
+      const execLegacyQ1Res = await request(legacyApp)
+        .get('/api/Procurement/dashboard/executive?fiscalYear=2570&quarter=Q1')
+        .set('Authorization', `Bearer ${legacyAdminToken}`);
+      expect(execLegacyQ1Res.status).toBe(200);
+      expect(execLegacyQ1Res.body.quarter).toBe('Q1');
+      expect(execLegacyQ1Res.body.allocatedBudget).toBeNull();
+      expect(execLegacyQ1Res.body.kpis.totalRecords).toBe(1);
+
       // 8. Verify creating PURCHASE (amount = null, then editing to >= 1), HIRING, and OTHER in 8-table Legacy Mode
       //    Existing max master sequence is 12 (from recv_legacy_1), existing max PO is 5 (from proc_legacy_1)
       const newPoDraft = await request(legacyApp)

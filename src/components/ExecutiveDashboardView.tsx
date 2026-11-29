@@ -396,6 +396,13 @@ export const ExecutiveDashboardView: React.FC = () => {
                 <p className="text-xs text-slate-400 font-mono mt-1">
                   ยอดเต็ม: {fmt(totalGrandBudget)} บาท
                 </p>
+                <p className="text-[11px] text-slate-400 font-mono mt-0.5">
+                  งบจัดสรร:{' '}
+                  {data.allocatedBudget !== null &&
+                  data.allocatedBudget !== undefined
+                    ? `${fmt(data.allocatedBudget)} บาท`
+                    : 'ไม่มีข้อมูล'}
+                </p>
               </div>
 
               <div className="mt-5 pt-3 border-t border-white/10 flex items-center justify-between text-xs font-mono">

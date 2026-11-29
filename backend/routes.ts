@@ -40,6 +40,7 @@ import {
   validateDatabaseCompatibility,
   withTransaction,
 } from './db';
+import { logger } from './logger';
 import {
   extractMasterSequencePrefix,
   formatMasterSequenceNumber,
@@ -102,8 +103,6 @@ interface MemorySessionEntry {
  */
 const legacyMemorySessions = new Map<string, MemorySessionEntry>();
 const legacyMemorySettings = new Map<string, string>([
-  ['allocated_budget_2570', '35000000.00'],
-  ['allocated_budget_2569', '32000000.00'],
   ['hospital_name', 'โรงพยาบาลสามชุก จังหวัดสุพรรณบุรี'],
   ['default_request_prefix', 'สพ ๐๐๓๓.๐๖/๑๔/'],
   ['allow_null_amount_types', 'PURCHASE,HIRING,OTHER'],
@@ -1272,8 +1271,21 @@ router.get('/dashboard/summary', requireAuth, async (req: Request, res: Response
       recentRecords: filtered.slice(0, 12),
     });
   } catch (err: any) {
+    const errMeta = {
+      endpoint: '/api/Procurement/dashboard/summary',
+      errorCode: err?.code || 'DASHBOARD_SUMMARY_ERROR',
+      errno: err?.errno ?? null,
+      sqlState: err?.sqlState ?? null,
+      fiscalYear: req.query.fiscalYear ?? null,
+      workGroupId: req.query.workGroupId ?? null,
+      departmentId: req.query.departmentId ?? null,
+      errorMessage: err?.message || 'Unknown error',
+    };
+    logger.error('Dashboard summary processing failed', errMeta);
+    console.error('[DASHBOARD_SUMMARY_ERROR]', JSON.stringify(errMeta));
     res.status(500).json({
       success: false,
+      code: errMeta.errorCode,
       message: 'เกิดข้อผิดพลาดในการดึงข้อมูลสรุป Dashboard',
     });
   }
@@ -1301,15 +1313,32 @@ router.get(
           ? fyRecords
           : fyRecords.filter((r) => getFiscalQuarter(r.requestDate) === quarter);
 
-      // Look up real allocated budget from app_settings
-      const settingRows = await dbQuery<{ setting_value: string }>(
-        `SELECT setting_value FROM app_settings WHERE setting_key = ?`,
-        [`allocated_budget_${fiscalYear}`]
-      );
-      const allocatedBudget =
-        settingRows.length > 0 && settingRows[0].setting_value
-          ? Number(settingRows[0].setting_value).toFixed(2)
+      // Look up real allocated budget from app_settings (if table exists) or legacyMemorySettings fallback
+      // If no budget is configured, return null (never 0 or mock data)
+      const budgetKey = `allocated_budget_${fiscalYear}`;
+      let rawBudgetValue: string | null = null;
+      if (hasTable('app_settings')) {
+        const settingRows = await dbQuery<{ setting_value: string }>(
+          `SELECT setting_value FROM app_settings WHERE setting_key = ?`,
+          [budgetKey]
+        );
+        if (
+          settingRows.length > 0 &&
+          settingRows[0].setting_value !== null &&
+          settingRows[0].setting_value !== undefined
+        ) {
+          rawBudgetValue = String(settingRows[0].setting_value).trim();
+        }
+      } else if (legacyMemorySettings.has(budgetKey)) {
+        rawBudgetValue = String(legacyMemorySettings.get(budgetKey) || '').trim();
+      }
+
+      const parsedBudget =
+        rawBudgetValue && rawBudgetValue !== '' && !Number.isNaN(Number(rawBudgetValue))
+          ? Number(rawBudgetValue)
           : null;
+      const allocatedBudget =
+        parsedBudget !== null && parsedBudget > 0 ? parsedBudget.toFixed(2) : null;
 
       let poCount = 0;
       let poCents = 0;
@@ -1554,8 +1583,20 @@ router.get(
         pendingItems: pendingItems.slice(0, 20),
       });
     } catch (err: any) {
+      const errMeta = {
+        endpoint: '/api/Procurement/dashboard/executive',
+        errorCode: err?.code || 'DASHBOARD_EXECUTIVE_ERROR',
+        errno: err?.errno ?? null,
+        sqlState: err?.sqlState ?? null,
+        fiscalYear: req.query.fiscalYear ?? null,
+        quarter: req.query.quarter ?? null,
+        errorMessage: err?.message || 'Unknown error',
+      };
+      logger.error('Executive dashboard processing failed', errMeta);
+      console.error('[DASHBOARD_EXECUTIVE_ERROR]', JSON.stringify(errMeta));
       res.status(500).json({
         success: false,
+        code: errMeta.errorCode,
         message: 'เกิดข้อผิดพลาดในการประมวลผล Dashboard ผู้บริหาร',
       });
     }
