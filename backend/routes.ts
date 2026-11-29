@@ -42,6 +42,19 @@ import {
 } from './db';
 import { logger } from './logger';
 import {
+  enqueueAndTriggerIndependentUpdate,
+  fetchLatestGitHubRelease,
+  getCurrentReleaseIdentity,
+  getSystemManagementStatus,
+  isUpdateJobCurrentlyRunning,
+  readApprovedReleases,
+  readSystemLogsTail,
+  readUpdateHistory,
+  readUpdateJobStatus,
+  validateBoundedUpdatePayload,
+  verifyReleaseIntegrity,
+} from './systemUpdater';
+import {
   extractMasterSequencePrefix,
   formatMasterSequenceNumber,
   formatOfficialNumber,
@@ -4753,7 +4766,554 @@ router.post(
 );
 
 // ============================================================================
-// 10. Unknown API Endpoint Handler (JSON 404 — Phase 4 Requirement)
+// 10. System Management & Built-in System Update APIs (SAM-DEV V1.2)
+//     เฉพาะ System Administrator (ADMIN) เท่านั้น ผู้ใช้ทั่วไปและผู้บริหารห้ามเรียกใช้งาน
+// ============================================================================
+
+/**
+ * ตรวจสอบ CSRF ตาม Authentication Model (Bearer Token + Origin Host Match)
+ */
+function verifyAdminCsrfProtection(req: Request, res: Response): boolean {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(403).json({
+      success: false,
+      code: 'CSRF_TOKEN_MISSING',
+      message: 'ปฏิเสธคำขอ: ไม่พบ Bearer Token สำหรับยืนยันตัวตน',
+    });
+    return false;
+  }
+
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const targetHost = String(
+        req.headers['x-forwarded-host'] || req.headers.host || ''
+      )
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      if (targetHost && originHost !== targetHost) {
+        res.status(403).json({
+          success: false,
+          code: 'CSRF_ORIGIN_MISMATCH',
+          message: 'ปฏิเสธคำขอ: Origin ของคำขอไม่ตรงกับเซิร์ฟเวอร์ปลายทาง (CSRF Protection)',
+        });
+        return false;
+      }
+    } catch {
+      res.status(403).json({
+        success: false,
+        code: 'CSRF_INVALID_ORIGIN',
+        message: 'ปฏิเสธคำขอ: รูปแบบ Origin Header ไม่ถูกต้อง',
+      });
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * ตรวจสอบรหัสผ่านของ Admin อีกครั้ง (Re-authentication) ก่อนอนุญาตให้สั่ง Update หรือ Rollback
+ */
+async function verifyAdminReAuthentication(
+  userId: string,
+  plainPassword: string
+): Promise<boolean> {
+  const rows = await dbQuery<{ password: string }>(
+    `SELECT password FROM users WHERE id = ? AND role = 'ADMIN'`,
+    [userId]
+  );
+  if (rows.length === 0 || !rows[0].password) {
+    return false;
+  }
+  return verifyPasswordHash(plainPassword, rows[0].password);
+}
+
+router.get(
+  '/system/status',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (_req: Request, res: Response) => {
+    try {
+      const status = await getSystemManagementStatus();
+      res.json({
+        success: true,
+        ...status,
+      });
+    } catch (err: any) {
+      logger.error('Failed to get system management status', {
+        error: err?.message,
+      });
+      res.status(500).json({
+        success: false,
+        message: 'ไม่สามารถอ่านสถานะระบบได้',
+      });
+    }
+  }
+);
+
+router.post(
+  '/system/check-update',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    if (!verifyAdminCsrfProtection(req, res)) return;
+    try {
+      const current = getCurrentReleaseIdentity();
+      const approvedList = readApprovedReleases();
+      const latestGh = await fetchLatestGitHubRelease();
+
+      // Match latest GitHub release against OS-Admin Approved Release Allowlist
+      const matchedApproved = approvedList.find(
+        (a) =>
+          a.releaseId === latestGh.releaseId ||
+          a.commitSha.toLowerCase() === latestGh.commitSha.toLowerCase() ||
+          a.version === latestGh.version
+      );
+
+      let approvalState: 'APPROVED' | 'UNAPPROVED' | 'TAMPERED' | 'UP_TO_DATE' =
+        'UNAPPROVED';
+      let integrityMessage =
+        'เวอร์ชันนี้ยังไม่ได้รับการอนุมัติในรายการ Approved Release Allowlist โดยผู้ดูแลระบบเซิร์ฟเวอร์ (OS Administrator)';
+      let canUpdate = false;
+
+      if (matchedApproved) {
+        const integrity = verifyReleaseIntegrity(matchedApproved, {
+          commitSha: latestGh.commitSha,
+          checksumSha256: latestGh.checksumSha256,
+        });
+        if (!integrity.valid) {
+          approvalState = 'TAMPERED';
+          integrityMessage =
+            integrity.reason || 'ตรวจพบการแก้ไขข้อมูล Release ไม่ตรงกับที่ได้รับอนุมัติ';
+          canUpdate = false;
+        } else if (
+          current.commitSha !== 'unknown' &&
+          current.commitSha.toLowerCase().startsWith(
+            matchedApproved.commitSha.toLowerCase().slice(0, 7)
+          ) &&
+          current.version === matchedApproved.version
+        ) {
+          approvalState = 'UP_TO_DATE';
+          integrityMessage = 'ระบบเป็นเวอร์ชันที่ได้รับอนุมัติล่าสุดแล้ว';
+          canUpdate = false;
+        } else {
+          approvalState = 'APPROVED';
+          integrityMessage = `ได้รับการอนุมัติให้อัปเดตโดย ${matchedApproved.approvedBy} (ตรวจสอบ Immutable Commit SHA และ Checksum ผ่านแล้ว)`;
+          canUpdate = true;
+        }
+      }
+
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'MASTER_DATA_UPDATE',
+        details: `ตรวจสอบอัปเดตระบบจาก GitHub: พบเวอร์ชัน ${latestGh.version} (${latestGh.commitSha.slice(
+          0,
+          7
+        )}) สถานะ=${approvalState}`,
+      });
+
+      res.json({
+        success: true,
+        checkedAt: new Date().toISOString(),
+        currentVersion: current.version,
+        currentCommit: current.commitSha,
+        latestGitHubRelease: latestGh,
+        approvedRelease: matchedApproved || null,
+        allApprovedReleases: approvedList,
+        approvalState,
+        integrityMessage,
+        canUpdate,
+        builtinUpdateEnabled:
+          process.env.BUILTIN_SYSTEM_UPDATE_ENABLED === 'true',
+      });
+    } catch (err: any) {
+      logger.error('GitHub update check failed', { error: err?.message });
+      res.status(502).json({
+        success: false,
+        code: 'GITHUB_CHECK_FAILED',
+        message:
+          err?.message || 'ไม่สามารถเชื่อมต่อกับ GitHub เพื่อตรวจสอบเวอร์ชันล่าสุดได้',
+      });
+    }
+  }
+);
+
+router.post(
+  '/system/update',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    if (!verifyAdminCsrfProtection(req, res)) return;
+
+    // 1. Validate bounded input payload (reject arbitrary commands, paths, URLs, args)
+    const validation = validateBoundedUpdatePayload({
+      ...req.body,
+      operation: req.body?.operation ?? 'UPDATE',
+    });
+    if (!validation.valid || !validation.sanitized) {
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'SECURITY_ALERT',
+        details: `ปฏิเสธคำขออัปเดตระบบเนื่องจากข้อมูลนำเข้าไม่ผ่านการตรวจสอบ: ${validation.error}`,
+      });
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_UPDATE_PAYLOAD',
+        message: validation.error,
+      });
+      return;
+    }
+
+    const { releaseId, operation, requestId, adminPassword } =
+      validation.sanitized;
+    if (operation !== 'UPDATE') {
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_OPERATION',
+        message: 'Endpoint นี้อนุญาตเฉพาะคำสั่ง UPDATE เท่านั้น',
+      });
+      return;
+    }
+
+    // 2. Verify Built-in Update is explicitly enabled by OS Administrator
+    if (process.env.BUILTIN_SYSTEM_UPDATE_ENABLED !== 'true') {
+      res.status(403).json({
+        success: false,
+        code: 'BUILTIN_UPDATE_DISABLED',
+        message:
+          'ระบบอัปเดตผ่านหน้าเว็บถูกปิดไว้ตามค่าเริ่มต้นด้านความปลอดภัย (BUILTIN_SYSTEM_UPDATE_ENABLED=false) กรุณาเปิดใช้งานหลังจากติดตั้ง Independent Updater หรือรัน Update.ps1 บนเซิร์ฟเวอร์',
+      });
+      return;
+    }
+
+    // 3. Re-authenticate Admin password against database hash
+    const reAuthOk = await verifyAdminReAuthentication(
+      req.user!.id,
+      adminPassword
+    );
+    if (!reAuthOk) {
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'SECURITY_ALERT',
+        details: `ยืนยันรหัสผ่านผู้ดูแลระบบ (Re-authentication) ไม่สำเร็จก่อนสั่งอัปเดตเวอร์ชัน ${releaseId}`,
+      });
+      res.status(401).json({
+        success: false,
+        code: 'REAUTH_FAILED',
+        message: 'รหัสผ่านผู้ดูแลระบบไม่ถูกต้อง ไม่สามารถดำเนินการอัปเดตระบบได้',
+      });
+      return;
+    }
+
+    // 4. Prevent Concurrent Update Jobs
+    if (isUpdateJobCurrentlyRunning()) {
+      res.status(409).json({
+        success: false,
+        code: 'UPDATE_ALREADY_IN_PROGRESS',
+        message:
+          'มีงานอัปเดตระบบกำลังทำงานอยู่แล้ว กรุณารอให้งานปัจจุบันเสร็จสิ้นก่อนสั่งอัปเดตซ้ำ',
+      });
+      return;
+    }
+
+    // 5. Prevent Request Replay
+    const history = readUpdateHistory();
+    const currentJob = readUpdateJobStatus();
+    if (
+      currentJob.requestId === requestId ||
+      history.some((h) => h.requestId === requestId)
+    ) {
+      res.status(409).json({
+        success: false,
+        code: 'DUPLICATE_REQUEST_ID',
+        message: 'รหัสคำขอ (requestId) นี้ถูกใช้งานไปแล้ว (ป้องกันการส่งคำสั่งซ้ำ)',
+      });
+      return;
+    }
+
+    // 6. Verify releaseId is in OS-Admin Approved Release Allowlist
+    const approvedList = readApprovedReleases();
+    const approvedEntry = approvedList.find((a) => a.releaseId === releaseId);
+    if (!approvedEntry) {
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'SECURITY_ALERT',
+        details: `ปฏิเสธการอัปเดตไปยังเวอร์ชัน ${releaseId} เนื่องจากไม่อยู่ในรายการ Approved Release Allowlist`,
+      });
+      res.status(403).json({
+        success: false,
+        code: 'RELEASE_NOT_APPROVED',
+        message: `เวอร์ชัน "${releaseId}" ไม่ได้รับอนุมัติในรายการ Approved Release Allowlist`,
+      });
+      return;
+    }
+
+    // 7. Verify Immutable Commit SHA & Checksum Integrity (including against GitHub if reachable)
+    let ghCandidate: { commitSha?: string; checksumSha256?: string } | undefined;
+    try {
+      const gh = await fetchLatestGitHubRelease();
+      if (gh.releaseId === releaseId || gh.version === approvedEntry.version) {
+        ghCandidate = {
+          commitSha: gh.commitSha,
+          checksumSha256: gh.checksumSha256,
+        };
+      }
+    } catch {
+      // If offline/local test, still verify entry format strictly
+    }
+
+    const integrity = verifyReleaseIntegrity(approvedEntry, ghCandidate);
+    if (!integrity.valid) {
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'SECURITY_ALERT',
+        details: `ปฏิเสธการอัปเดตเวอร์ชัน ${releaseId} เนื่องจากตรวจพบการแก้ไข Commit/Checksum: ${integrity.reason}`,
+      });
+      res.status(400).json({
+        success: false,
+        code: 'RELEASE_INTEGRITY_FAILED',
+        message: integrity.reason || 'ความถูกต้องของ Release ไม่ผ่านการตรวจสอบ',
+      });
+      return;
+    }
+
+    try {
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'MASTER_DATA_UPDATE',
+        details: `ผู้ดูแลระบบสั่งอัปเดตระบบเป็นเวอร์ชัน ${approvedEntry.version} (Release: ${releaseId}, Commit: ${approvedEntry.commitSha.slice(
+          0,
+          7
+        )}, RequestID: ${requestId})`,
+      });
+
+      const jobStatus = await enqueueAndTriggerIndependentUpdate(
+        {
+          requestId,
+          operation: 'UPDATE',
+          releaseId,
+          requestedBy: req.user!.username,
+          requestedAt: new Date().toISOString(),
+        },
+        approvedEntry
+      );
+
+      res.json({
+        success: true,
+        message: 'ส่งคำขออัปเดตไปยัง Independent Background Updater เรียบร้อยแล้ว',
+        jobStatus,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        code: 'UPDATER_TRIGGER_FAILED',
+        message: err?.message || 'เกิดข้อผิดพลาดในการเรียกทำงานตัวอัปเดตพื้นหลัง',
+      });
+    }
+  }
+);
+
+router.post(
+  '/system/rollback',
+  requireAuth,
+  requireRole(['ADMIN']),
+  async (req: Request, res: Response) => {
+    if (!verifyAdminCsrfProtection(req, res)) return;
+
+    const validation = validateBoundedUpdatePayload({
+      ...req.body,
+      operation: req.body?.operation ?? 'ROLLBACK',
+    });
+    if (!validation.valid || !validation.sanitized) {
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'SECURITY_ALERT',
+        details: `ปฏิเสธคำขอย้อนกลับเวอร์ชันเนื่องจากข้อมูลนำเข้าไม่ถูกต้อง: ${validation.error}`,
+      });
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_ROLLBACK_PAYLOAD',
+        message: validation.error,
+      });
+      return;
+    }
+
+    const { releaseId, operation, requestId, adminPassword } =
+      validation.sanitized;
+    if (operation !== 'ROLLBACK') {
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_OPERATION',
+        message: 'Endpoint นี้อนุญาตเฉพาะคำสั่ง ROLLBACK เท่านั้น',
+      });
+      return;
+    }
+
+    if (process.env.BUILTIN_SYSTEM_UPDATE_ENABLED !== 'true') {
+      res.status(403).json({
+        success: false,
+        code: 'BUILTIN_UPDATE_DISABLED',
+        message:
+          'ระบบย้อนกลับเวอร์ชันผ่านหน้าเว็บถูกปิดไว้ตามค่าเริ่มต้นด้านความปลอดภัย (BUILTIN_SYSTEM_UPDATE_ENABLED=false)',
+      });
+      return;
+    }
+
+    const reAuthOk = await verifyAdminReAuthentication(
+      req.user!.id,
+      adminPassword
+    );
+    if (!reAuthOk) {
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'SECURITY_ALERT',
+        details: `ยืนยันรหัสผ่านผู้ดูแลระบบไม่สำเร็จก่อนสั่ง Rollback ไปยัง ${releaseId}`,
+      });
+      res.status(401).json({
+        success: false,
+        code: 'REAUTH_FAILED',
+        message: 'รหัสผ่านผู้ดูแลระบบไม่ถูกต้อง ไม่สามารถย้อนกลับเวอร์ชันได้',
+      });
+      return;
+    }
+
+    if (isUpdateJobCurrentlyRunning()) {
+      res.status(409).json({
+        success: false,
+        code: 'UPDATE_ALREADY_IN_PROGRESS',
+        message: 'มีงานอัปเดตหรือย้อนกลับเวอร์ชันกำลังทำงานอยู่แล้ว',
+      });
+      return;
+    }
+
+    const history = readUpdateHistory();
+    const currentJob = readUpdateJobStatus();
+    if (
+      currentJob.requestId === requestId ||
+      history.some((h) => h.requestId === requestId)
+    ) {
+      res.status(409).json({
+        success: false,
+        code: 'DUPLICATE_REQUEST_ID',
+        message: 'รหัสคำขอ (requestId) นี้ถูกใช้งานไปแล้ว',
+      });
+      return;
+    }
+
+    const approvedList = readApprovedReleases();
+    const approvedEntry = approvedList.find((a) => a.releaseId === releaseId);
+    if (!approvedEntry) {
+      res.status(403).json({
+        success: false,
+        code: 'RELEASE_NOT_APPROVED',
+        message: `เวอร์ชัน "${releaseId}" ไม่ได้อยู่ในรายการ Approved Release ที่อนุญาตให้ย้อนกลับ`,
+      });
+      return;
+    }
+
+    const integrity = verifyReleaseIntegrity(approvedEntry);
+    if (!integrity.valid) {
+      res.status(400).json({
+        success: false,
+        code: 'RELEASE_INTEGRITY_FAILED',
+        message: integrity.reason || 'ความถูกต้องของ Release ไม่ผ่านการตรวจสอบ',
+      });
+      return;
+    }
+
+    try {
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'MASTER_DATA_UPDATE',
+        details: `ผู้ดูแลระบบสั่งย้อนกลับเวอร์ชัน (Application Rollback) ไปยัง ${approvedEntry.version} (Release: ${releaseId}, Commit: ${approvedEntry.commitSha.slice(
+          0,
+          7
+        )}, RequestID: ${requestId}) โดยไม่ย้อนกลับฐานข้อมูล`,
+      });
+
+      const jobStatus = await enqueueAndTriggerIndependentUpdate(
+        {
+          requestId,
+          operation: 'ROLLBACK',
+          releaseId,
+          requestedBy: req.user!.username,
+          requestedAt: new Date().toISOString(),
+        },
+        approvedEntry
+      );
+
+      res.json({
+        success: true,
+        message:
+          'ส่งคำขอย้อนกลับเวอร์ชัน (Application Rollback) ไปยัง Independent Background Updater เรียบร้อยแล้ว',
+        jobStatus,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        code: 'ROLLBACK_TRIGGER_FAILED',
+        message: err?.message || 'เกิดข้อผิดพลาดในการเรียกทำงานตัวอัปเดตพื้นหลัง',
+      });
+    }
+  }
+);
+
+router.get(
+  '/system/update-status',
+  requireAuth,
+  requireRole(['ADMIN']),
+  (_req: Request, res: Response) => {
+    const jobStatus = readUpdateJobStatus();
+    const identity = getCurrentReleaseIdentity();
+    res.json({
+      success: true,
+      currentVersion: identity.version,
+      currentCommit: identity.commitSha,
+      jobStatus,
+    });
+  }
+);
+
+router.get(
+  '/system/history',
+  requireAuth,
+  requireRole(['ADMIN']),
+  (_req: Request, res: Response) => {
+    const history = readUpdateHistory();
+    res.json({
+      success: true,
+      history,
+    });
+  }
+);
+
+router.get(
+  '/system/logs',
+  requireAuth,
+  requireRole(['ADMIN']),
+  (_req: Request, res: Response) => {
+    const logs = readSystemLogsTail(120);
+    res.json({
+      success: true,
+      ...logs,
+    });
+  }
+);
+
+// ============================================================================
+// 11. Unknown API Endpoint Handler (JSON 404 — Phase 4 Requirement)
 //     API ที่ไม่มีอยู่ต้องตอบกลับเป็น JSON 404 เสมอ ห้ามส่ง index.html กลับไป
 // ============================================================================
 router.use((req: Request, res: Response) => {

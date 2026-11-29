@@ -57,6 +57,13 @@ import {
 } from '../src/shared/numbering';
 import { RecordType } from '../src/types';
 import { safeParseJsonColumn } from '../backend/routes';
+import {
+  appendUpdateHistory,
+  setCustomGitHubReleaseFetcher,
+  setCustomIndependentUpdaterExecutor,
+  UPDATE_STAGE_THAI_LABELS,
+  writeUpdateJobStatus,
+} from '../backend/systemUpdater';
 
 describe('Part 1: Numbering Engine, Thai Numerals & Fiscal Year Boundary (P0-04 / Cases 11-14, 16-17, 26-27)', () => {
   it('[Case 27 / P0-04] converts and parses between Arabic and Thai numerals accurately', () => {
@@ -1568,4 +1575,629 @@ describe('Part 4: Legacy 8-Table Schema Compatibility & Fail-Closed Core Integri
     }
   });
 });
+
+describe('Part 5: Built-in System Update & Background Service Suite (SAM-DEV V1.2 / FEATURE 03)', () => {
+  it('enforces Admin-only authorization, Re-authentication, Approved Release Allowlist, Tamper rejection, Concurrency/Replay protection, Build Failure safety, Update Success, Health Check Rollback, and WinSW/Deployment Script contracts', async () => {
+    const tmpStateDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'samchuk_system_update_state_')
+    );
+    const prevStateDir = process.env.PROCUREMENT_SYSTEM_STATE_DIR;
+    const prevBuiltinEnabled = process.env.BUILTIN_SYSTEM_UPDATE_ENABLED;
+
+    try {
+      process.env.PROCUREMENT_SYSTEM_STATE_DIR = tmpStateDir;
+      delete process.env.BUILTIN_SYSTEM_UPDATE_ENABLED; // Default OFF
+
+      await resetTestDatabase(':memory:');
+      const updateApp = await createApp({ skipVite: true });
+
+      // 1. Login as ADMIN, USER (officer), and EXECUTIVE
+      const adminLogin = await request(updateApp)
+        .post('/api/Procurement/auth/login')
+        .send({ username: 'admin', password: 'Samchuk@2570' });
+      expect(adminLogin.status).toBe(200);
+      const adminToken = adminLogin.body.token;
+
+      const userLogin = await request(updateApp)
+        .post('/api/Procurement/auth/login')
+        .send({ username: 'officer', password: 'Officer@2570' });
+      expect(userLogin.status).toBe(200);
+      const userToken = userLogin.body.token;
+
+      const execLogin = await request(updateApp)
+        .post('/api/Procurement/auth/login')
+        .send({ username: 'executive', password: 'Executive@2570' });
+      expect(execLogin.status).toBe(200);
+      const execToken = execLogin.body.token;
+
+      // 2. Non-Admin (USER & EXECUTIVE) MUST be denied on all /system/* endpoints (HTTP 403)
+      for (const nonAdminToken of [userToken, execToken]) {
+        const sRes = await request(updateApp)
+          .get('/api/Procurement/system/status')
+          .set('Authorization', `Bearer ${nonAdminToken}`);
+        expect(sRes.status).toBe(403);
+
+        const cRes = await request(updateApp)
+          .post('/api/Procurement/system/check-update')
+          .set('Authorization', `Bearer ${nonAdminToken}`);
+        expect(cRes.status).toBe(403);
+
+        const uRes = await request(updateApp)
+          .post('/api/Procurement/system/update')
+          .set('Authorization', `Bearer ${nonAdminToken}`)
+          .send({
+            releaseId: 'v2.1.0',
+            operation: 'UPDATE',
+            requestId: 'req_nonadmin_001',
+            adminPassword: 'Officer@2570',
+            confirmDowntime: true,
+          });
+        expect(uRes.status).toBe(403);
+
+        const rRes = await request(updateApp)
+          .post('/api/Procurement/system/rollback')
+          .set('Authorization', `Bearer ${nonAdminToken}`)
+          .send({
+            releaseId: 'v2.0.0',
+            operation: 'ROLLBACK',
+            requestId: 'req_nonadmin_002',
+            adminPassword: 'Officer@2570',
+            confirmDowntime: true,
+          });
+        expect(rRes.status).toBe(403);
+      }
+
+      // 3. Admin can access System Status (Real runtime values, no mock data)
+      const adminStatusRes = await request(updateApp)
+        .get('/api/Procurement/system/status')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(adminStatusRes.status).toBe(200);
+      expect(adminStatusRes.body.currentVersion).toBeTruthy();
+      expect(adminStatusRes.body.nodeVersion).toBe(process.version);
+      expect(adminStatusRes.body.appStatus).toBe('ONLINE');
+      expect(adminStatusRes.body.database.connected).toBe(true);
+      expect(adminStatusRes.body.windowsService.serviceName).toBe(
+        'ProcurementStandalone'
+      );
+      expect(adminStatusRes.body.windowsService.runtimeConfigured).toBe(
+        'D:\\WebApps\\Procurement\\Runtime\\node-v22.23.5-win-x64\\node.exe'
+      );
+      expect(adminStatusRes.body.builtinUpdateEnabled).toBe(false);
+
+      // 4. Write OS-Admin Approved Release Allowlist to external state directory
+      const approvedCommit = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4';
+      const approvedChecksum =
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+      const rollbackCommit = '08a73f8000000000000000000000000000000000';
+      const rollbackChecksum =
+        '1111111111111111111111111111111111111111111111111111111111111111';
+
+      fs.writeFileSync(
+        path.join(tmpStateDir, 'approved-releases.json'),
+        JSON.stringify(
+          {
+            approvedReleases: [
+              {
+                releaseId: 'v2.1.0',
+                version: '2.1.0',
+                commitSha: approvedCommit,
+                checksumSha256: approvedChecksum,
+                approvedAt: '2026-11-29T00:00:00.000Z',
+                approvedBy: 'OS Administrator (Samchuk IT)',
+                releaseNotes:
+                  'FEATURE 03: Built-in System Update & Background Service (SAM-DEV V1.2)',
+                isRollbackTarget: false,
+              },
+              {
+                releaseId: 'v2.0.0-stable',
+                version: '2.0.0',
+                commitSha: rollbackCommit,
+                checksumSha256: rollbackChecksum,
+                approvedAt: '2026-11-28T00:00:00.000Z',
+                approvedBy: 'OS Administrator (Samchuk IT)',
+                releaseNotes: 'Known-good stable baseline V2.0.0',
+                isRollbackTarget: true,
+              },
+            ],
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+
+      // 5. Check Update from GitHub: Case A — Unapproved Release on GitHub -> UNAPPROVED (canUpdate = false)
+      setCustomGitHubReleaseFetcher(async () => ({
+        releaseId: 'v2.2.0-unapproved',
+        version: '2.2.0',
+        commitSha: '9999999999999999999999999999999999999999',
+        checksumSha256: approvedChecksum,
+        publishedAt: '2026-11-29T01:00:00.000Z',
+        releaseNotes: 'Experimental commit not yet approved by OS Admin',
+        sourceUrl:
+          'https://github.com/jk9krnvb6g-ai/Samchuk-Hospital-Procurement-Standalone/releases/tag/v2.2.0',
+      }));
+
+      const checkUnapproved = await request(updateApp)
+        .post('/api/Procurement/system/check-update')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(checkUnapproved.status).toBe(200);
+      expect(checkUnapproved.body.approvalState).toBe('UNAPPROVED');
+      expect(checkUnapproved.body.canUpdate).toBe(false);
+
+      // 6. Check Update from GitHub: Case B — Tampered Checksum/Commit -> TAMPERED (canUpdate = false)
+      setCustomGitHubReleaseFetcher(async () => ({
+        releaseId: 'v2.1.0',
+        version: '2.1.0',
+        commitSha: approvedCommit,
+        checksumSha256:
+          'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', // Tampered hash!
+        publishedAt: '2026-11-29T02:00:00.000Z',
+        releaseNotes: 'Tampered release package',
+        sourceUrl:
+          'https://github.com/jk9krnvb6g-ai/Samchuk-Hospital-Procurement-Standalone/releases/tag/v2.1.0',
+      }));
+
+      const checkTampered = await request(updateApp)
+        .post('/api/Procurement/system/check-update')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(checkTampered.status).toBe(200);
+      expect(checkTampered.body.approvalState).toBe('TAMPERED');
+      expect(checkTampered.body.canUpdate).toBe(false);
+
+      // 7. Check Update from GitHub: Case C — Valid Approved Release -> APPROVED (canUpdate = true)
+      setCustomGitHubReleaseFetcher(async () => ({
+        releaseId: 'v2.1.0',
+        version: '2.1.0',
+        commitSha: approvedCommit,
+        checksumSha256: approvedChecksum,
+        publishedAt: '2026-11-29T03:00:00.000Z',
+        releaseNotes:
+          'FEATURE 03: Built-in System Update & Background Service (SAM-DEV V1.2)',
+        sourceUrl:
+          'https://github.com/jk9krnvb6g-ai/Samchuk-Hospital-Procurement-Standalone/releases/tag/v2.1.0',
+      }));
+
+      const checkApproved = await request(updateApp)
+        .post('/api/Procurement/system/check-update')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(checkApproved.status).toBe(200);
+      expect(checkApproved.body.approvalState).toBe('APPROVED');
+      expect(checkApproved.body.canUpdate).toBe(true);
+
+      // 8. Built-in Update is disabled by default -> returns 403 BUILTIN_UPDATE_DISABLED
+      const disabledAttempt = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_default_off_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(disabledAttempt.status).toBe(403);
+      expect(disabledAttempt.body.code).toBe('BUILTIN_UPDATE_DISABLED');
+
+      // Enable Built-in Update for the remaining verification cases
+      process.env.BUILTIN_SYSTEM_UPDATE_ENABLED = 'true';
+
+      // 9. Reject arbitrary PowerShell command injection / extra fields / path traversal (HTTP 400)
+      const injectionAttempt = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_inject_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+          command: 'powershell.exe -Command "Remove-Item C:\\*"',
+        });
+      expect(injectionAttempt.status).toBe(400);
+      expect(injectionAttempt.body.code).toBe('INVALID_UPDATE_PAYLOAD');
+
+      const traversalAttempt = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: '../../etc/passwd',
+          operation: 'UPDATE',
+          requestId: 'req_traversal_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(traversalAttempt.status).toBe(400);
+      expect(traversalAttempt.body.code).toBe('INVALID_UPDATE_PAYLOAD');
+
+      // 10. Reject wrong Admin Re-authentication password (HTTP 401) & CSRF Origin mismatch (HTTP 403)
+      const wrongPassAttempt = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_wrongpass_01',
+          adminPassword: 'WrongPassword123!',
+          confirmDowntime: true,
+        });
+      expect(wrongPassAttempt.status).toBe(401);
+      expect(wrongPassAttempt.body.code).toBe('REAUTH_FAILED');
+
+      const csrfMismatchAttempt = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Host', '10.2.0.23:4102')
+        .set('Origin', 'https://evil-attacker.example.com')
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_csrf_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(csrfMismatchAttempt.status).toBe(403);
+      expect(csrfMismatchAttempt.body.code).toBe('CSRF_ORIGIN_MISMATCH');
+
+      // 11. Reject Unapproved Release ID even with valid Admin credentials (HTTP 403)
+      const unapprovedUpdateAttempt = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.2.0-unapproved',
+          operation: 'UPDATE',
+          requestId: 'req_unapproved_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(unapprovedUpdateAttempt.status).toBe(403);
+      expect(unapprovedUpdateAttempt.body.code).toBe('RELEASE_NOT_APPROVED');
+
+      // 12. Reject Tampered Release when GitHub checksum does not match allowlist (HTTP 400)
+      setCustomGitHubReleaseFetcher(async () => ({
+        releaseId: 'v2.1.0',
+        version: '2.1.0',
+        commitSha:
+          'bad0000000000000000000000000000000000000', // Tampered commit on GitHub
+        checksumSha256: approvedChecksum,
+        publishedAt: '2026-11-29T03:00:00.000Z',
+        releaseNotes: 'Tampered commit',
+        sourceUrl: 'https://github.com/jk9krnvb6g-ai/Samchuk-Hospital-Procurement-Standalone',
+      }));
+
+      const tamperedUpdateAttempt = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_tampered_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(tamperedUpdateAttempt.status).toBe(400);
+      expect(tamperedUpdateAttempt.body.code).toBe('RELEASE_INTEGRITY_FAILED');
+
+      // Restore valid GitHub fetcher
+      setCustomGitHubReleaseFetcher(async () => ({
+        releaseId: 'v2.1.0',
+        version: '2.1.0',
+        commitSha: approvedCommit,
+        checksumSha256: approvedChecksum,
+        publishedAt: '2026-11-29T03:00:00.000Z',
+        releaseNotes:
+          'FEATURE 03: Built-in System Update & Background Service (SAM-DEV V1.2)',
+        sourceUrl:
+          'https://github.com/jk9krnvb6g-ai/Samchuk-Hospital-Procurement-Standalone/releases/tag/v2.1.0',
+      }));
+
+      // 13. Simulate Build Failure in Staging -> Live Database and existing application remain intact
+      const countBeforeBuildFail = await dbQuery<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM procurements`
+      );
+
+      setCustomIndependentUpdaterExecutor(async (req, rel) => {
+        writeUpdateJobStatus({
+          requestId: req.requestId,
+          operation: req.operation,
+          releaseId: req.releaseId,
+          targetVersion: rel.version,
+          targetCommit: rel.commitSha,
+          previousVersion: '2.0.0',
+          previousCommit: rollbackCommit,
+          stage: 'FAILED',
+          stageLabel: UPDATE_STAGE_THAI_LABELS.FAILED,
+          startedAt: req.requestedAt,
+          updatedAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+          healthVerified: false,
+          rollbackPerformed: false,
+          errorMessage:
+            'Staging Build Failed (npm run build exited with code 1). Live service and database untouched.',
+          requestedBy: req.requestedBy,
+        });
+        appendUpdateHistory({
+          requestId: req.requestId,
+          operation: req.operation,
+          releaseId: req.releaseId,
+          fromVersion: '2.0.0',
+          fromCommit: rollbackCommit,
+          toVersion: rel.version,
+          toCommit: rel.commitSha,
+          status: 'FAILED',
+          stageLabel: UPDATE_STAGE_THAI_LABELS.FAILED,
+          healthVerified: false,
+          rollbackPerformed: false,
+          requestedBy: req.requestedBy,
+          startedAt: req.requestedAt,
+          completedAt: new Date().toISOString(),
+          details: 'Staging Build Failed — ระบบเดิมและฐานข้อมูลไม่ได้รับผลกระทบ',
+        });
+        const lockPath = path.join(tmpStateDir, 'update-lock.json');
+        if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+      });
+
+      const buildFailRes = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_build_fail_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(buildFailRes.status).toBe(200);
+      expect(buildFailRes.body.jobStatus.stage).toBe('FAILED');
+      expect(buildFailRes.body.jobStatus.stageLabel).toBe('อัปเดตไม่สำเร็จ');
+
+      const countAfterBuildFail = await dbQuery<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM procurements`
+      );
+      expect(countAfterBuildFail[0].cnt).toBe(countBeforeBuildFail[0].cnt);
+
+      // 14. Replay Protection: Re-sending the same requestId ('req_build_fail_01') MUST be rejected (HTTP 409)
+      const replayAttempt = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_build_fail_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(replayAttempt.status).toBe(409);
+      expect(replayAttempt.body.code).toBe('DUPLICATE_REQUEST_ID');
+
+      // 15. Concurrent Update Protection: While a job is in BUILDING stage, a second update request MUST return HTTP 409
+      setCustomIndependentUpdaterExecutor(async (req, rel) => {
+        // Leave job in BUILDING stage to test concurrent rejection
+        writeUpdateJobStatus({
+          requestId: req.requestId,
+          operation: req.operation,
+          releaseId: req.releaseId,
+          targetVersion: rel.version,
+          targetCommit: rel.commitSha,
+          previousVersion: '2.0.0',
+          previousCommit: rollbackCommit,
+          stage: 'BUILDING',
+          stageLabel: UPDATE_STAGE_THAI_LABELS.BUILDING,
+          startedAt: req.requestedAt,
+          updatedAt: new Date().toISOString(),
+          completedAt: null,
+          healthVerified: false,
+          rollbackPerformed: false,
+          errorMessage: null,
+          requestedBy: req.requestedBy,
+        });
+      });
+
+      const firstConcurrent = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_in_progress_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(firstConcurrent.status).toBe(200);
+      expect(firstConcurrent.body.jobStatus.stage).toBe('BUILDING');
+
+      const secondConcurrent = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_in_progress_02',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(secondConcurrent.status).toBe(409);
+      expect(secondConcurrent.body.code).toBe('UPDATE_ALREADY_IN_PROGRESS');
+
+      // Clear lock and complete the job to test Update Success & Health Check Rollback
+      const lockPath = path.join(tmpStateDir, 'update-lock.json');
+      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+      writeUpdateJobStatus({
+        ...firstConcurrent.body.jobStatus,
+        stage: 'IDLE',
+        stageLabel: UPDATE_STAGE_THAI_LABELS.IDLE,
+      });
+
+      // 16. Simulate Full Update Success (All stages -> Health Check Verified -> COMPLETED)
+      setCustomIndependentUpdaterExecutor(async (req, rel) => {
+        writeUpdateJobStatus({
+          requestId: req.requestId,
+          operation: req.operation,
+          releaseId: req.releaseId,
+          targetVersion: rel.version,
+          targetCommit: rel.commitSha,
+          previousVersion: '2.0.0',
+          previousCommit: rollbackCommit,
+          stage: 'COMPLETED',
+          stageLabel: UPDATE_STAGE_THAI_LABELS.COMPLETED,
+          startedAt: req.requestedAt,
+          updatedAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+          healthVerified: true,
+          rollbackPerformed: false,
+          errorMessage: null,
+          requestedBy: req.requestedBy,
+        });
+        appendUpdateHistory({
+          requestId: req.requestId,
+          operation: req.operation,
+          releaseId: req.releaseId,
+          fromVersion: '2.0.0',
+          fromCommit: rollbackCommit,
+          toVersion: rel.version,
+          toCommit: rel.commitSha,
+          status: 'COMPLETED',
+          stageLabel: UPDATE_STAGE_THAI_LABELS.COMPLETED,
+          healthVerified: true,
+          rollbackPerformed: false,
+          requestedBy: req.requestedBy,
+          startedAt: req.requestedAt,
+          completedAt: new Date().toISOString(),
+          details: 'อัปเดตสำเร็จและผ่านการตรวจสอบ HTTPS, Health Check และ Version',
+        });
+        if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+      });
+
+      const successUpdateRes = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_update_success_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(successUpdateRes.status).toBe(200);
+      expect(successUpdateRes.body.jobStatus.stage).toBe('COMPLETED');
+      expect(successUpdateRes.body.jobStatus.stageLabel).toBe('อัปเดตสำเร็จ');
+      expect(successUpdateRes.body.jobStatus.healthVerified).toBe(true);
+
+      // 17. Simulate Health Check Failure -> Automatic Application Rollback (ROLLED_BACK) without touching Database
+      setCustomIndependentUpdaterExecutor(async (req, rel) => {
+        writeUpdateJobStatus({
+          requestId: req.requestId,
+          operation: req.operation,
+          releaseId: req.releaseId,
+          targetVersion: rel.version,
+          targetCommit: rel.commitSha,
+          previousVersion: '2.0.0',
+          previousCommit: rollbackCommit,
+          stage: 'ROLLED_BACK',
+          stageLabel: UPDATE_STAGE_THAI_LABELS.ROLLED_BACK,
+          startedAt: req.requestedAt,
+          updatedAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+          healthVerified: true,
+          rollbackPerformed: true,
+          errorMessage:
+            'Health Check ไม่ผ่านหลังอัปเดต ระบบจึง Rollback แอปพลิเคชันกลับไปยังเวอร์ชัน 2.0.0 อัตโนมัติ',
+          requestedBy: req.requestedBy,
+        });
+        appendUpdateHistory({
+          requestId: req.requestId,
+          operation: req.operation,
+          releaseId: req.releaseId,
+          fromVersion: '2.1.0',
+          fromCommit: approvedCommit,
+          toVersion: '2.0.0',
+          toCommit: rollbackCommit,
+          status: 'ROLLED_BACK',
+          stageLabel: UPDATE_STAGE_THAI_LABELS.ROLLED_BACK,
+          healthVerified: true,
+          rollbackPerformed: true,
+          requestedBy: req.requestedBy,
+          startedAt: req.requestedAt,
+          completedAt: new Date().toISOString(),
+          details: 'Rollback แอปพลิเคชันสำเร็จหลัง Health Check ไม่ผ่าน โดยไม่ย้อนกลับฐานข้อมูล',
+        });
+        if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+      });
+
+      const rollbackRes = await request(updateApp)
+        .post('/api/Procurement/system/rollback')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.0.0-stable',
+          operation: 'ROLLBACK',
+          requestId: 'req_rollback_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(rollbackRes.status).toBe(200);
+      expect(rollbackRes.body.jobStatus.stage).toBe('ROLLED_BACK');
+      expect(rollbackRes.body.jobStatus.stageLabel).toBe('Rollback สำเร็จ');
+      expect(rollbackRes.body.jobStatus.rollbackPerformed).toBe(true);
+
+      // 18. Verify Update History & System Logs endpoints
+      const historyRes = await request(updateApp)
+        .get('/api/Procurement/system/history')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(historyRes.status).toBe(200);
+      expect(historyRes.body.history.length).toBeGreaterThanOrEqual(3);
+
+      const logsRes = await request(updateApp)
+        .get('/api/Procurement/system/logs')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(logsRes.status).toBe(200);
+      expect(Array.isArray(logsRes.body.applicationLogs)).toBe(true);
+      expect(Array.isArray(logsRes.body.securityLogs)).toBe(true);
+
+      // 19. Verify Standard SAM-DEV V1.2 Entry-Point Scripts & Pinned WinSW Runtime Configuration
+      const standardScripts = [
+        'Install.ps1',
+        'Update.ps1',
+        'Backup.ps1',
+        'Restore.ps1',
+        'Uninstall.ps1',
+        'scripts/invoke-independent-updater.ps1',
+        'scripts/register-updater-task.ps1',
+      ];
+      for (const scriptRel of standardScripts) {
+        const fullScriptPath = path.resolve(process.cwd(), scriptRel);
+        expect(fs.existsSync(fullScriptPath)).toBe(true);
+        const scriptText = fs.readFileSync(fullScriptPath, 'utf8');
+        expect(scriptText).toContain('$LASTEXITCODE');
+        expect(scriptText).not.toMatch(/DROP\s+DATABASE/i);
+        expect(scriptText).not.toMatch(/git\s+reset\s+--hard/i);
+      }
+
+      const winSwXml = fs.readFileSync(
+        path.resolve(process.cwd(), 'service', 'ProcurementStandalone.xml'),
+        'utf8'
+      );
+      expect(winSwXml).toContain(
+        '<executable>D:\\WebApps\\Procurement\\Runtime\\node-v22.23.5-win-x64\\node.exe</executable>'
+      );
+      expect(winSwXml).toContain(
+        '<env name="PROCUREMENT_ENV_FILE" value="D:\\WebApps\\Procurement\\Config\\.env.production" />'
+      );
+    } finally {
+      setCustomGitHubReleaseFetcher(null);
+      setCustomIndependentUpdaterExecutor(null);
+      if (prevStateDir === undefined) {
+        delete process.env.PROCUREMENT_SYSTEM_STATE_DIR;
+      } else {
+        process.env.PROCUREMENT_SYSTEM_STATE_DIR = prevStateDir;
+      }
+      if (prevBuiltinEnabled === undefined) {
+        delete process.env.BUILTIN_SYSTEM_UPDATE_ENABLED;
+      } else {
+        process.env.BUILTIN_SYSTEM_UPDATE_ENABLED = prevBuiltinEnabled;
+      }
+      fs.rmSync(tmpStateDir, { recursive: true, force: true });
+    }
+  });
+});
+
 

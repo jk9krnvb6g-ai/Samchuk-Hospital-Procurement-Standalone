@@ -14,8 +14,8 @@
   <name>Samchuk Hospital Procurement Standalone</name>
   <description>ระบบทะเบียนคุมพัสดุ โรงพยาบาลสามชุก จังหวัดสุพรรณบุรี (Standalone Single-Port HTTPS Service Port 4102)</description>
 
-  <!-- Executable: Node.js runtime -->
-  <executable>C:\Program Files\nodejs\node.exe</executable>
+  <!-- Executable: Pinned Node.js Runtime (SAM-DEV V1.2: Never Global Runtime) -->
+  <executable>D:\WebApps\Procurement\Runtime\node-v22.23.5-win-x64\node.exe</executable>
   <arguments>--import tsx server.ts</arguments>
 
   <!-- Standard Directory Structure -->
@@ -35,12 +35,13 @@
   <env name="PORT" value="4102" />
   <env name="FRONTEND_BASE_PATH" value="/Procurement/" />
   <env name="API_BASE_PATH" value="/api/Procurement" />
-  <env name="PROCUREMENT_ENV_FILE" value="D:/WebApps/Procurement/Config/.env" />
+  <env name="PROCUREMENT_ENV_FILE" value="D:\WebApps\Procurement\Config\.env.production" />
+  <env name="PROCUREMENT_SYSTEM_STATE_DIR" value="D:\WebApps\Procurement\Config" />
   <env name="HTTPS_ENABLED" value="true" />
-  <env name="HTTPS_CERT_PATH" value="D:/WebApps/Procurement/Certs/server.crt" />
-  <env name="HTTPS_KEY_PATH" value="D:/WebApps/Procurement/Certs/server.key" />
-  <env name="LOG_DIR" value="D:/WebApps/Procurement/Logs" />
-  <env name="BACKUP_DIR" value="D:/Backups/Procurement" />
+  <env name="HTTPS_CERT_PATH" value="D:\WebApps\Procurement\Certs\server.crt" />
+  <env name="HTTPS_KEY_PATH" value="D:\WebApps\Procurement\Certs\server.key" />
+  <env name="LOG_DIR" value="D:\WebApps\Procurement\Logs" />
+  <env name="BACKUP_DIR" value="D:\Backups\Procurement" />
 
   <!-- Graceful Shutdown -->
   <stoptimeout>15sec</stoptimeout>

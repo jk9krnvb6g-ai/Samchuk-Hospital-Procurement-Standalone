@@ -18,6 +18,7 @@ param(
     [string]$BackupRoot     = "D:\Backups\Procurement",
     [int]$Port              = 4102,
     [string]$ServiceAccount = "NT AUTHORITY\LocalService",
+    [string]$NodeRuntimeExe = "D:\WebApps\Procurement\Runtime\node-v22.23.5-win-x64\node.exe",
     [string]$WinSwSource    = "D:\Installers\WinSW-x64.exe"
 )
 
@@ -30,12 +31,14 @@ function Assert-CommandExitCode {
     }
 }
 
-Write-Host "=== [$ServiceName] Installing & Hardening Windows Service via WinSW ===" -ForegroundColor Cyan
+Write-Host "=== [$ServiceName] Installing & Hardening Windows Service via WinSW (SAM-DEV V1.2) ===" -ForegroundColor Cyan
 
 # 1. Ensure Standard Directory Structure exists
 $dirs = @(
     "$InstallRoot\App",
     "$InstallRoot\Config",
+    "$InstallRoot\Config\update-queue",
+    "$InstallRoot\Runtime",
     "$InstallRoot\Logs",
     "$InstallRoot\Logs\Service",
     "$InstallRoot\Service",
@@ -52,15 +55,14 @@ foreach ($dir in $dirs) {
     }
 }
 
-# 2. Verify Node.js Executable Path
-$nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
-if (-not $nodeCmd) {
-    throw "[FAIL-CLOSED] node.exe not found in PATH. Please install Node.js before registering the service."
+# 2. Verify Pinned Node.js Runtime Path (SAM-DEV V1.2: Never substitute global runtime silently)
+if (-not (Test-Path $NodeRuntimeExe)) {
+    throw "[FAIL-CLOSED] Pinned Node.js runtime not found at '$NodeRuntimeExe'. Place node-v22.23.5-win-x64 in '$InstallRoot\Runtime\node-v22.23.5-win-x64\node.exe'."
 }
-$nodePath = $nodeCmd.Source
+$nodePath = $NodeRuntimeExe
 $nodeVersion = & $nodePath -v
-Assert-CommandExitCode "node.exe -v"
-Write-Host "Verified Node.js Executable: $nodePath ($nodeVersion)" -ForegroundColor Green
+Assert-CommandExitCode "Pinned node.exe -v"
+Write-Host "Verified Pinned Node.js Runtime: $nodePath ($nodeVersion)" -ForegroundColor Green
 
 # 3. Verify WinSW Wrapper Executable
 $serviceExe = "$InstallRoot\Service\$ServiceName.exe"
@@ -75,7 +77,7 @@ if (-not (Test-Path $serviceExe)) {
     }
 }
 
-# 4. Copy, Parameterize & Validate WinSW XML Configuration Consistency (P0-08)
+# 4. Copy, Parameterize & Validate WinSW XML Configuration Consistency (P0-08 & SAM-DEV V1.2)
 $repoXml = Join-Path $PSScriptRoot "..\service\ProcurementStandalone.xml"
 if (-not (Test-Path $repoXml)) {
     throw "[FAIL-CLOSED] Missing WinSW XML template at $repoXml"
@@ -87,6 +89,7 @@ $xmlContent = $xmlContent -replace '<executable>.*?</executable>', "<executable>
 $xmlContent = $xmlContent -replace '<workingdirectory>.*?</workingdirectory>', "<workingdirectory>$InstallRoot\App</workingdirectory>"
 $xmlContent = $xmlContent -replace '<logpath>.*?</logpath>', "<logpath>$InstallRoot\Logs\Service</logpath>"
 $xmlContent = $xmlContent -replace '<env name="PORT" value=".*?"\s*/>', "<env name=`"PORT`" value=`"$Port`" />"
+$xmlContent = $xmlContent -replace '<env name="PROCUREMENT_ENV_FILE" value=".*?"\s*/>', "<env name=`"PROCUREMENT_ENV_FILE`" value=`"$InstallRoot\Config\.env.production`" />"
 Set-Content -Path $serviceXml -Value $xmlContent -Encoding UTF8
 
 # Parse and verify XML fields match parameters
@@ -116,18 +119,18 @@ foreach ($sensitiveDir in @("$InstallRoot\Config", "$InstallRoot\Certs")) {
     Assert-CommandExitCode "icacls.exe hardening on $sensitiveDir"
 }
 
-# App & Service: Grant Read & Execute to ServiceAccount
-foreach ($rxDir in @("$InstallRoot\App", "$InstallRoot\Service")) {
+# App, Service & Pinned Runtime: Grant Read & Execute to ServiceAccount (Web App cannot modify Runtime or Service binaries)
+foreach ($rxDir in @("$InstallRoot\App", "$InstallRoot\Service", "$InstallRoot\Runtime")) {
     & icacls.exe $rxDir /grant "${ServiceAccount}:(OI)(CI)RX" | Out-Null
     Assert-CommandExitCode "icacls.exe RX grant on $rxDir"
 }
 
-# Logs & Backups: Grant Modify (Read/Write/Rotate) to ServiceAccount
-foreach ($rwDir in @("$InstallRoot\Logs", $BackupRoot)) {
+# Logs, Backups & Update Queue Subfolder: Grant Modify to ServiceAccount (approved-releases.json & .env.production remain Read-Only)
+foreach ($rwDir in @("$InstallRoot\Logs", $BackupRoot, "$InstallRoot\Config\update-queue")) {
     & icacls.exe $rwDir /grant "${ServiceAccount}:(OI)(CI)M" | Out-Null
     Assert-CommandExitCode "icacls.exe Modify grant on $rwDir"
 }
-Write-Host "Verified NTFS permissions for App, Config, Certs, Logs, and Backups." -ForegroundColor Green
+Write-Host "Verified NTFS permissions for App, Runtime, Config, UpdateQueue, Certs, Logs, and Backups." -ForegroundColor Green
 
 # 6. Verify Production .env and HTTPS Certificates
 $envPath = "$InstallRoot\App\.env"

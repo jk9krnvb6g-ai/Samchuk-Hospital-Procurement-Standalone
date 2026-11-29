@@ -27,6 +27,7 @@ import {
   Lock,
   LogOut,
   Menu,
+  Server,
   Settings,
   Shield,
   ShieldAlert,
@@ -50,6 +51,7 @@ import { LoginRegisterView } from './components/LoginRegisterView';
 import { ProcurementRegistryView } from './components/ProcurementRegistryView';
 import { RecordHistoryModal } from './components/RecordHistoryModal';
 import { ScreenLockModal } from './components/ScreenLockModal';
+import { SystemManagementView } from './components/SystemManagementView';
 import { apiRequest, getStoredToken, setStoredToken } from './services/api';
 import { getFiscalYear } from './shared/numbering';
 import {
@@ -74,7 +76,8 @@ export type MenuKey =
   | 'users'
   | 'recycle_bin'
   | 'audit_logs'
-  | 'settings';
+  | 'settings'
+  | 'system_management';
 
 export default function App() {
   // สถานะผู้ใช้งานปัจจุบันและสถานะการตรวจสอบเซสชันเมื่อเปิดแอปครั้งแรก
@@ -302,6 +305,13 @@ export default function App() {
       key: 'settings',
       label: 'ตั้งค่าระบบ & โครงสร้าง',
       icon: Settings,
+      roles: ['ADMIN'],
+      section: 'ADMIN',
+    },
+    {
+      key: 'system_management',
+      label: 'จัดการระบบ',
+      icon: Server,
       roles: ['ADMIN'],
       section: 'ADMIN',
     },
@@ -696,6 +706,9 @@ export default function App() {
               onMasterDataChanged={() => loadMasterData(currentUser)}
             />
           )}
+
+          {activeMenu === 'system_management' &&
+            currentUser.role === 'ADMIN' && <SystemManagementView />}
         </main>
       </div>
 
@@ -783,9 +796,15 @@ export default function App() {
           type="button"
           onClick={() => setMobileNavOpen(true)}
           className={`relative flex flex-col items-center justify-center py-1.5 rounded-xl transition-colors cursor-pointer ${
-            ['executive', 'pending_users', 'users', 'recycle_bin', 'audit_logs', 'settings'].includes(
-              activeMenu
-            )
+            [
+              'executive',
+              'pending_users',
+              'users',
+              'recycle_bin',
+              'audit_logs',
+              'settings',
+              'system_management',
+            ].includes(activeMenu)
               ? 'text-teal-600 font-extrabold bg-teal-50/70'
               : 'text-slate-500 font-medium'
           }`}
