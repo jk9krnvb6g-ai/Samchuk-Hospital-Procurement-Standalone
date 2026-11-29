@@ -258,69 +258,6 @@ export const LoginRegisterView: React.FC<Props> = ({ onLoginSuccess }) => {
               </div>
             </div>
           </div>
-
-          {/* Quick Login Helper on Desktop */}
-          <div className="hidden lg:block mt-8 pt-5 border-t border-white/10">
-            <p className="text-xs font-bold text-teal-300 mb-2.5">
-              เข้าสู่ระบบด่วนตามบทบาทสิทธิ์ (คลิกเพื่อกรอกข้อมูล):
-            </p>
-            <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('LOGIN');
-                  setUsername('admin');
-                  setPassword('Samchuk@2570');
-                  setErrorMsg(null);
-                }}
-                className="w-full text-left px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 transition-colors flex items-center justify-between text-xs cursor-pointer"
-              >
-                <span>
-                  <strong className="text-white font-mono">admin</strong>
-                  <span className="text-slate-300"> · ผู้ดูแลระบบพัสดุ (รหัส: Samchuk@2570)</span>
-                </span>
-                <span className="font-mono text-xs font-bold text-teal-300">
-                  ADMIN
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('LOGIN');
-                  setUsername('officer');
-                  setPassword('Officer@2570');
-                  setErrorMsg(null);
-                }}
-                className="w-full text-left px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 transition-colors flex items-center justify-between text-xs cursor-pointer"
-              >
-                <span>
-                  <strong className="text-white font-mono">officer</strong>
-                  <span className="text-slate-300"> · เจ้าหน้าที่พัสดุ (รหัส: Officer@2570)</span>
-                </span>
-                <span className="font-mono text-xs font-bold text-emerald-400">
-                  USER
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('LOGIN');
-                  setUsername('executive');
-                  setPassword('Executive@2570');
-                  setErrorMsg(null);
-                }}
-                className="w-full text-left px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 transition-colors flex items-center justify-between text-xs cursor-pointer"
-              >
-                <span>
-                  <strong className="text-white font-mono">executive</strong>
-                  <span className="text-slate-300"> · ผู้บริหาร (รหัส: Executive@2570)</span>
-                </span>
-                <span className="font-mono text-xs font-bold text-amber-400">
-                  EXECUTIVE
-                </span>
-              </button>
-            </div>
-          </div>
         </div>
 
         {/* Right Column: Authentication & Registration Form (First on Mobile) */}
@@ -489,66 +426,6 @@ export const LoginRegisterView: React.FC<Props> = ({ onLoginSuccess }) => {
                   </button>
                 </div>
               </form>
-
-              {/* Mobile Quick-Login Buttons (< lg) right below form for 1-tap access on phones */}
-              <div className="lg:hidden mt-5 pt-4 border-t border-slate-100">
-                <p className="text-xs font-bold text-slate-600 mb-2">
-                  เข้าสู่ระบบด่วนตามบทบาทสิทธิ์ (แตะเพื่อกรอก):
-                </p>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('LOGIN');
-                      setUsername('admin');
-                      setPassword('Samchuk@2570');
-                      setErrorMsg(null);
-                    }}
-                    className="p-2.5 rounded-xl bg-teal-50 border border-teal-200 text-left cursor-pointer"
-                  >
-                    <div className="text-xs font-extrabold text-teal-800 font-mono">
-                      ADMIN
-                    </div>
-                    <div className="text-[11px] text-slate-600 truncate">
-                      ผู้ดูแลระบบ
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('LOGIN');
-                      setUsername('officer');
-                      setPassword('Officer@2570');
-                      setErrorMsg(null);
-                    }}
-                    className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-left cursor-pointer"
-                  >
-                    <div className="text-xs font-extrabold text-slate-800 font-mono">
-                      USER
-                    </div>
-                    <div className="text-[11px] text-slate-600 truncate">
-                      จนท.พัสดุ
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('LOGIN');
-                      setUsername('executive');
-                      setPassword('Executive@2570');
-                      setErrorMsg(null);
-                    }}
-                    className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-left cursor-pointer"
-                  >
-                    <div className="text-xs font-extrabold text-amber-800 font-mono">
-                      EXEC
-                    </div>
-                    <div className="text-[11px] text-slate-600 truncate">
-                      ผู้บริหาร
-                    </div>
-                  </button>
-                </div>
-              </div>
 
               <div className="mt-6 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-slate-500">
                 <span>เจ้าหน้าที่ใหม่ที่ยังไม่มีบัญชีผู้ใช้งาน?</span>
