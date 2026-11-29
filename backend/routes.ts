@@ -29,9 +29,14 @@ import {
   checkBackdatedChronologyTx,
   dbExecute,
   dbQuery,
+  formatDbTimestamp,
   generateMasterSequenceTx,
   generateOfficialNumberTx,
   getActiveDbEngine,
+  hasColumn,
+  hasTable,
+  normalizeDbDate,
+  parseDbTimestamp,
   validateDatabaseCompatibility,
   withTransaction,
 } from './db';
@@ -41,6 +46,7 @@ import {
   formatOfficialNumber,
   getFiscalQuarter,
   getFiscalYear,
+  getFiscalYearDateRange,
   parseMasterSequenceNumber,
   parseOfficialRunningNumber,
   resolveWorkGroupPrefix,
@@ -77,8 +83,32 @@ declare global {
 const router = express.Router();
 
 // ============================================================================
-// Security: Secret Management, Rate Limiting & CAPTCHA Store
+// Security: Secret Management, Rate Limiting & Legacy Fallback Stores
 // ============================================================================
+
+interface MemorySessionEntry {
+  token_hash: string;
+  user_id: string;
+  expires_at: number;
+  created_at: number;
+  revoked_at: number | null;
+  ip_address: string;
+  user_agent: string;
+}
+
+/**
+ * In-memory session & settings fallback store สำหรับกรณีที่ฐานข้อมูลเดิมมีเฉพาะ 8 ตารางหลัก
+ * (ยังไม่ได้รัน SQL สร้างตารางเสริม `sessions` หรือ `app_settings`)
+ */
+const legacyMemorySessions = new Map<string, MemorySessionEntry>();
+const legacyMemorySettings = new Map<string, string>([
+  ['allocated_budget_2570', '35000000.00'],
+  ['allocated_budget_2569', '32000000.00'],
+  ['hospital_name', 'โรงพยาบาลสามชุก จังหวัดสุพรรณบุรี'],
+  ['default_request_prefix', 'สพ ๐๐๓๓.๐๖/๑๔/'],
+  ['allow_null_amount_types', 'PURCHASE,HIRING,OTHER'],
+  ['permanent_delete_policy', 'ADMIN_MULTI_STEP_ONLY'],
+]);
 
 function getSessionSecret(): string {
   const envSecret = process.env.SESSION_SECRET;
@@ -137,13 +167,7 @@ function verifyPasswordHash(plainPassword: string, storedHash: string): boolean 
 }
 
 /**
- * P0-02: Safe Cross-Database JSON Column Parser (MySQL 8.0 JSON vs SQLite TEXT)
- * - ใน MySQL 8.0 คอลัมน์ชนิด JSON (เช่น audit_logs.changes, backup_history.record_counts)
- *   จะถูก mysql2 driver แปลงเป็น JavaScript Array/Object มาให้โดยอัตโนมัติ (เช่น `[]` หรือ `{}`)
- *   ซึ่งหากนำไปเข้า `JSON.parse([])` จะถูกแปลงเป็น `JSON.parse("")` และเกิด
- *   `SyntaxError: Unexpected end of JSON input` ทันที!
- * - ฟังก์ชันนี้รองรับทั้ง Object/Array ที่ผ่านการ Parse มาแล้ว, JSON String จาก SQLite,
- *   ค่า null/undefined/empty string และ JSON ที่เสียหาย (Malformed JSON) โดยไม่โยน Unhandled Error
+ * P0-02: Safe Cross-Database JSON Column Parser (MySQL 8.0 / MariaDB 10.11 JSON/LONGTEXT vs SQLite TEXT)
  */
 export function safeParseJsonColumn<T>(raw: unknown, fallback: T): T {
   if (raw === null || raw === undefined) {
@@ -198,13 +222,14 @@ async function writeAuditLog(params: {
   changes?: AuditFieldChange[];
 }): Promise<void> {
   const id = `audit_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+  const now = Date.now();
   await dbExecute(
     `INSERT INTO audit_logs (
       id, timestamp, user_id, user_name, action, record_id, request_id, details, changes
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
-      Date.now(),
+      formatDbTimestamp('audit_logs', 'timestamp', now),
       params.userId,
       params.userName,
       params.action,
@@ -249,21 +274,42 @@ export async function requireAuth(
     const tokenHash = hashToken(rawToken);
     const now = Date.now();
 
-    const sessionRows = await dbQuery<{
-      token_hash: string;
-      user_id: string;
-      expires_at: number;
-      revoked_at: number | null;
-    }>(
-      `SELECT token_hash, user_id, expires_at, revoked_at
-       FROM sessions WHERE token_hash = ?`,
-      [tokenHash]
-    );
+    let sessionUserId: string | null = null;
+    let sessionExpiresAt = 0;
+    let sessionRevokedAt: number | null = null;
+
+    if (hasTable('sessions')) {
+      const sessionRows = await dbQuery<{
+        token_hash: string;
+        user_id: string;
+        expires_at: number | string;
+        revoked_at: number | string | null;
+      }>(
+        `SELECT token_hash, user_id, expires_at, revoked_at
+         FROM sessions WHERE token_hash = ?`,
+        [tokenHash]
+      );
+      if (sessionRows.length > 0) {
+        sessionUserId = sessionRows[0].user_id;
+        sessionExpiresAt = parseDbTimestamp(sessionRows[0].expires_at);
+        sessionRevokedAt =
+          sessionRows[0].revoked_at !== null && sessionRows[0].revoked_at !== undefined
+            ? parseDbTimestamp(sessionRows[0].revoked_at) || 1
+            : null;
+      }
+    } else {
+      const memSession = legacyMemorySessions.get(tokenHash);
+      if (memSession) {
+        sessionUserId = memSession.user_id;
+        sessionExpiresAt = memSession.expires_at;
+        sessionRevokedAt = memSession.revoked_at;
+      }
+    }
 
     if (
-      sessionRows.length === 0 ||
-      sessionRows[0].revoked_at !== null ||
-      Number(sessionRows[0].expires_at) <= now
+      !sessionUserId ||
+      sessionRevokedAt !== null ||
+      sessionExpiresAt <= now
     ) {
       res.status(401).json({
         success: false,
@@ -277,17 +323,18 @@ export async function requireAuth(
       id: string;
       username: string;
       name: string;
-      email: string;
+      email?: string;
       role: UserRole;
       department_id: string;
       status: string;
     }>(
-      `SELECT id, username, name, email, role, department_id, status
-       FROM users WHERE id = ?`,
-      [sessionRows[0].user_id]
+      `SELECT * FROM users WHERE id = ?`,
+      [sessionUserId]
     );
 
-    if (userRows.length === 0 || userRows[0].status !== 'ACTIVE') {
+    const rawUserStatus = userRows[0]?.status ? String(userRows[0].status).toUpperCase() : 'ACTIVE';
+    const userStatus = rawUserStatus === 'APPROVED' ? 'ACTIVE' : rawUserStatus;
+    if (userRows.length === 0 || userStatus !== 'ACTIVE') {
       res.status(403).json({
         success: false,
         code: 'ACCOUNT_INACTIVE',
@@ -302,9 +349,9 @@ export async function requireAuth(
       username: u.username,
       name: u.name,
       email: u.email || '',
-      role: u.role,
+      role: (u.role || 'USER') as UserRole,
       departmentId: u.department_id || '',
-      status: u.status,
+      status: userStatus,
       tokenHash,
     };
     next();
@@ -370,14 +417,19 @@ async function fetchHydratedProcurements(options?: {
     dbQuery(`SELECT id, name, department_id FROM users`),
   ]);
 
+  // รองรับทั้งการจับคู่ด้วย procurement_id และการจับคู่ย้อนหลังด้วย request_id (กรณีข้อมูล Legacy ที่ procurement_id เป็น NULL)
   const consByProcId = new Map<string, any>();
+  const consByReqId = new Map<string, any>();
   for (const c of consRows) {
     if (c.procurement_id) consByProcId.set(c.procurement_id, c);
+    if (c.request_id && !consByReqId.has(c.request_id)) consByReqId.set(c.request_id, c);
   }
 
   const recvByProcId = new Map<string, any>();
+  const recvByReqId = new Map<string, any>();
   for (const r of recvRows) {
     if (r.procurement_id) recvByProcId.set(r.procurement_id, r);
+    if (r.request_id && !recvByReqId.has(r.request_id)) recvByReqId.set(r.request_id, r);
   }
 
   const deptMap = new Map<string, any>();
@@ -390,13 +442,14 @@ async function fetchHydratedProcurements(options?: {
   for (const u of userRows) userMap.set(u.id, u);
 
   let records: ProcurementRecord[] = procRows.map((p) => {
-    const isDeleted = Boolean(p.is_deleted);
-    const isLocked = Boolean(p.is_locked);
-    const cons = consByProcId.get(p.id) || null;
-    const recv = recvByProcId.get(p.id) || null;
+    const isDeleted = Boolean(Number(p.is_deleted ?? 0));
+    const isLocked = Boolean(Number(p.is_locked ?? 0));
+    const cons = consByProcId.get(p.id) || (p.request_id ? consByReqId.get(p.request_id) : null) || null;
+    const recv = recvByProcId.get(p.id) || (p.request_id ? recvByReqId.get(p.request_id) : null) || null;
     const dept = deptMap.get(p.department_id);
     const wg = dept ? wgMap.get(dept.work_group_id) : null;
     const creator = userMap.get(p.created_by);
+    const cleanReqDate = normalizeDbDate(p.request_date);
 
     const parsedAmount =
       p.amount === null || p.amount === undefined || p.amount === ''
@@ -404,17 +457,20 @@ async function fetchHydratedProcurements(options?: {
         : Number(p.amount);
 
     const hasCons = Boolean(
-      cons && cons.consideration_number && cons.consideration_number.trim() !== '-'
+      cons && cons.consideration_number && String(cons.consideration_number).trim() !== '-'
     );
     const hasRecv = Boolean(
-      recv && recv.delivery_note_no && recv.delivery_note_no.trim() !== '-'
+      recv && recv.delivery_note_no && String(recv.delivery_note_no).trim() !== '-'
     );
+
+    const createdAtMs = parseDbTimestamp(p.created_at);
+    const updatedAtMs = parseDbTimestamp(p.updated_at) || createdAtMs;
 
     return {
       id: p.id,
-      requestId: p.request_id,
-      requestDate: p.request_date,
-      fiscalYear: Number(p.fiscal_year || getFiscalYear(p.request_date)),
+      requestId: p.request_id || '',
+      requestDate: cleanReqDate,
+      fiscalYear: Number(p.fiscal_year || getFiscalYear(cleanReqDate)),
       category: p.category || '',
       itemCount: Number(p.item_count ?? 1),
       amount: parsedAmount,
@@ -428,38 +484,38 @@ async function fetchHydratedProcurements(options?: {
       departmentName: dept?.name || 'ไม่ระบุฝ่าย',
       workGroupId: dept?.work_group_id || '',
       workGroupName: wg?.name || 'ไม่ระบุกลุ่มงาน',
-      createdAt: Number(p.created_at || 0),
-      updatedAt: Number(p.updated_at || p.created_at || 0),
+      createdAt: createdAtMs,
+      updatedAt: updatedAtMs,
       isDeleted,
-      deletedAt: p.deleted_at ? Number(p.deleted_at) : null,
+      deletedAt: p.deleted_at ? parseDbTimestamp(p.deleted_at) : null,
       deletedBy: p.deleted_by || null,
       deleteReason: p.delete_reason || null,
       isLocked,
-      lockedAt: p.locked_at ? Number(p.locked_at) : null,
+      lockedAt: p.locked_at ? parseDbTimestamp(p.locked_at) : null,
       lockedBy: p.locked_by || null,
       lockReason: p.lock_reason || null,
       consideration: cons
         ? {
             id: cons.id,
-            procurementId: cons.procurement_id,
-            requestId: cons.request_id,
+            procurementId: cons.procurement_id || p.id,
+            requestId: cons.request_id || p.request_id,
             considerationNumber: cons.consideration_number,
-            considerationDate: cons.consideration_date,
-            createdBy: cons.created_by,
-            createdAt: Number(cons.created_at || 0),
-            updatedAt: Number(cons.updated_at || 0),
+            considerationDate: normalizeDbDate(cons.consideration_date),
+            createdBy: cons.created_by || p.created_by || '',
+            createdAt: parseDbTimestamp(cons.created_at) || createdAtMs,
+            updatedAt: parseDbTimestamp(cons.updated_at) || createdAtMs,
           }
         : null,
       receiving: recv
         ? {
             id: recv.id,
-            procurementId: recv.procurement_id,
-            requestId: recv.request_id,
+            procurementId: recv.procurement_id || p.id,
+            requestId: recv.request_id || p.request_id,
             deliveryNoteNo: recv.delivery_note_no,
-            receiveDate: recv.receive_date,
-            createdBy: recv.created_by,
-            createdAt: Number(recv.created_at || 0),
-            updatedAt: Number(recv.updated_at || 0),
+            receiveDate: normalizeDbDate(recv.receive_date),
+            createdBy: recv.created_by || p.created_by || '',
+            createdAt: parseDbTimestamp(recv.created_at) || createdAtMs,
+            updatedAt: parseDbTimestamp(recv.updated_at) || createdAtMs,
           }
         : null,
       state: computeProcurementState(isDeleted, isLocked, hasCons, hasRecv),
@@ -709,6 +765,7 @@ router.get('/health/ready', async (_req: Request, res: Response) => {
         databaseConnected: true,
         databaseEngine: engine,
         schemaCompatible: compat.compatible,
+        legacyCompatibleMode: compat.legacyCompatibleMode ?? false,
         transactionCompatible: compat.transactionCompatible,
         sequenceCompositePkValid: compat.sequenceCompositePkValid,
         criticalBlockersCount: compat.criticalBlockers.length,
@@ -729,6 +786,7 @@ router.get('/health/ready', async (_req: Request, res: Response) => {
       databaseConnected: true,
       databaseEngine: engine,
       schemaCompatible: true,
+      legacyCompatibleMode: compat.legacyCompatibleMode ?? false,
       transactionCompatible: compat.transactionCompatible,
       sequenceCompositePkValid: compat.sequenceCompositePkValid,
       criticalBlockersCount: 0,
@@ -797,23 +855,8 @@ router.post('/auth/login', async (req: Request, res: Response) => {
   }
 
   try {
-    const rows = await dbQuery<{
-      id: string;
-      username: string;
-      password: string;
-      name: string;
-      email: string;
-      role: UserRole;
-      department_id: string;
-      status: string;
-      provider_id: string | null;
-      position: string | null;
-      license_no: string | null;
-      created_at: number;
-    }>(
-      `SELECT id, username, password, name, email, role, department_id, status,
-              provider_id, position, license_no, created_at
-       FROM users WHERE LOWER(username) = LOWER(?)`,
+    const rows = await dbQuery<any>(
+      `SELECT * FROM users WHERE LOWER(username) = LOWER(?)`,
       [String(username).trim()]
     );
 
@@ -826,8 +869,9 @@ router.post('/auth/login', async (req: Request, res: Response) => {
     }
 
     const user = rows[0];
+    const userStatus = user.status ? String(user.status).toUpperCase() : 'ACTIVE';
 
-    if (user.status === 'PENDING') {
+    if (userStatus === 'PENDING') {
       res.status(403).json({
         success: false,
         message: 'บัญชีของท่านอยู่ระหว่างรอผู้ดูแลระบบ (ADMIN) อนุมัติสิทธิ์การเข้าใช้งาน',
@@ -835,7 +879,7 @@ router.post('/auth/login', async (req: Request, res: Response) => {
       return;
     }
 
-    if (user.status === 'SUSPENDED') {
+    if (userStatus === 'SUSPENDED') {
       res.status(403).json({
         success: false,
         message: 'บัญชีนี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบงานพัสดุ',
@@ -863,25 +907,39 @@ router.post('/auth/login', async (req: Request, res: Response) => {
     const ttlHours = Number(process.env.SESSION_TTL_HOURS || 8);
     const now = Date.now();
     const expiresAt = now + ttlHours * 3600_000;
+    const ipSlice = clientIp.slice(0, 60);
+    const uaSlice = String(req.headers['user-agent'] || '').slice(0, 250);
 
-    await dbExecute(
-      `INSERT INTO sessions (token_hash, user_id, expires_at, created_at, revoked_at, ip_address, user_agent)
-       VALUES (?, ?, ?, ?, NULL, ?, ?)`,
-      [
-        tokenHash,
-        user.id,
-        expiresAt,
-        now,
-        clientIp.slice(0, 60),
-        String(req.headers['user-agent'] || '').slice(0, 250),
-      ]
-    );
+    if (hasTable('sessions')) {
+      await dbExecute(
+        `INSERT INTO sessions (token_hash, user_id, expires_at, created_at, revoked_at, ip_address, user_agent)
+         VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+        [
+          tokenHash,
+          user.id,
+          formatDbTimestamp('sessions', 'expires_at', expiresAt),
+          formatDbTimestamp('sessions', 'created_at', now),
+          ipSlice,
+          uaSlice,
+        ]
+      );
+    } else {
+      legacyMemorySessions.set(tokenHash, {
+        token_hash: tokenHash,
+        user_id: user.id,
+        expires_at: expiresAt,
+        created_at: now,
+        revoked_at: null,
+        ip_address: ipSlice,
+        user_agent: uaSlice,
+      });
+    }
 
     await writeAuditLog({
       userId: user.id,
       userName: user.name,
       action: 'LOGIN',
-      details: `เข้าสู่ระบบสำเร็จ (${user.role})`,
+      details: `เข้าสู่ระบบสำเร็จ (${user.role || 'USER'})`,
     });
 
     res.json({
@@ -893,13 +951,13 @@ router.post('/auth/login', async (req: Request, res: Response) => {
         username: user.username,
         name: user.name,
         email: user.email || '',
-        role: user.role,
+        role: user.role || 'USER',
         departmentId: user.department_id || '',
-        status: user.status,
-        providerId: user.provider_id,
-        position: user.position,
-        licenseNo: user.license_no,
-        createdAt: Number(user.created_at),
+        status: userStatus,
+        providerId: user.provider_id ?? null,
+        position: user.position ?? null,
+        licenseNo: user.license_no ?? null,
+        createdAt: parseDbTimestamp(user.created_at),
       },
     });
   } catch (err: any) {
@@ -913,10 +971,18 @@ router.post('/auth/login', async (req: Request, res: Response) => {
 router.post('/auth/logout', requireAuth, async (req: Request, res: Response) => {
   try {
     if (req.user) {
-      await dbExecute(
-        `UPDATE sessions SET revoked_at = ? WHERE token_hash = ?`,
-        [Date.now(), req.user.tokenHash]
-      );
+      const now = Date.now();
+      if (hasTable('sessions')) {
+        await dbExecute(
+          `UPDATE sessions SET revoked_at = ? WHERE token_hash = ?`,
+          [formatDbTimestamp('sessions', 'revoked_at', now), req.user.tokenHash]
+        );
+      } else {
+        const mem = legacyMemorySessions.get(req.user.tokenHash);
+        if (mem) {
+          mem.revoked_at = now;
+        }
+      }
       await writeAuditLog({
         userId: req.user.id,
         userName: req.user.name,
@@ -931,10 +997,8 @@ router.post('/auth/logout', requireAuth, async (req: Request, res: Response) => 
 });
 
 router.get('/auth/me', requireAuth, async (req: Request, res: Response) => {
-  const userRows = await dbQuery(
-    `SELECT id, username, name, email, role, department_id, status,
-            provider_id, position, license_no, created_at
-     FROM users WHERE id = ?`,
+  const userRows = await dbQuery<any>(
+    `SELECT * FROM users WHERE id = ?`,
     [req.user!.id]
   );
   const u = userRows[0];
@@ -945,13 +1009,13 @@ router.get('/auth/me', requireAuth, async (req: Request, res: Response) => {
       username: u.username,
       name: u.name,
       email: u.email || '',
-      role: u.role,
+      role: u.role || 'USER',
       departmentId: u.department_id || '',
-      status: u.status,
-      providerId: u.provider_id,
-      position: u.position,
-      licenseNo: u.license_no,
-      createdAt: Number(u.created_at),
+      status: u.status ? String(u.status).toUpperCase() : 'ACTIVE',
+      providerId: u.provider_id ?? null,
+      position: u.position ?? null,
+      licenseNo: u.license_no ?? null,
+      createdAt: parseDbTimestamp(u.created_at),
     },
   });
 });
@@ -1010,24 +1074,46 @@ router.post('/auth/register', async (req: Request, res: Response) => {
     const hashed = bcrypt.hashSync(String(password).trim(), 10);
     const now = Date.now();
 
+    const cols = ['id', 'username', 'password', 'name', 'role', 'department_id', 'status'];
+    const vals: any[] = [
+      newId,
+      String(username).trim(),
+      hashed,
+      String(name).trim(),
+      'USER',
+      String(departmentId),
+      'PENDING',
+    ];
+
+    if (hasColumn('users', 'email')) {
+      cols.push('email');
+      vals.push(email ? String(email).trim() : '');
+    }
+
+    if (hasColumn('users', 'provider_id')) {
+      cols.push('provider_id');
+      vals.push(providerId ? String(providerId).trim() : null);
+    }
+    if (hasColumn('users', 'position')) {
+      cols.push('position');
+      vals.push(position ? String(position).trim() : null);
+    }
+    if (hasColumn('users', 'license_no')) {
+      cols.push('license_no');
+      vals.push(licenseNo ? String(licenseNo).trim() : null);
+    }
+    if (hasColumn('users', 'created_at')) {
+      cols.push('created_at');
+      vals.push(formatDbTimestamp('users', 'created_at', now));
+    }
+    if (hasColumn('users', 'updated_at')) {
+      cols.push('updated_at');
+      vals.push(formatDbTimestamp('users', 'updated_at', now));
+    }
+
     await dbExecute(
-      `INSERT INTO users (
-        id, username, password, name, email, role, department_id, status,
-        provider_id, position, license_no, approved_by, approved_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'USER', ?, 'PENDING', ?, ?, ?, NULL, NULL, ?, ?)`,
-      [
-        newId,
-        String(username).trim(),
-        hashed,
-        String(name).trim(),
-        email ? String(email).trim() : '',
-        String(departmentId),
-        providerId ? String(providerId).trim() : null,
-        position ? String(position).trim() : null,
-        licenseNo ? String(licenseNo).trim() : null,
-        now,
-        now,
-      ]
+      `INSERT INTO users (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+      vals
     );
 
     await writeAuditLog({
@@ -1054,16 +1140,22 @@ router.post('/auth/register', async (req: Request, res: Response) => {
 // Public lookup of active departments for the registration form
 router.get('/auth/public-departments', async (_req: Request, res: Response) => {
   const [depts, wgs] = await Promise.all([
-    dbQuery(`SELECT id, name, work_group_id FROM departments WHERE is_active = 1 ORDER BY id`),
-    dbQuery(`SELECT id, name, prefix FROM work_groups WHERE is_active = 1 ORDER BY id`),
+    dbQuery(`SELECT * FROM departments ORDER BY id`),
+    dbQuery(`SELECT * FROM work_groups ORDER BY id`),
   ]);
+  const activeDepts = depts.filter(
+    (d) => d.is_active === null || d.is_active === undefined || Number(d.is_active) === 1
+  );
+  const activeWgs = wgs.filter(
+    (w) => w.is_active === null || w.is_active === undefined || Number(w.is_active) === 1
+  );
   res.json({
-    departments: depts.map((d) => ({
+    departments: activeDepts.map((d) => ({
       id: d.id,
       name: d.name,
       workGroupId: d.work_group_id,
     })),
-    workGroups: wgs.map((w) => ({
+    workGroups: activeWgs.map((w) => ({
       id: w.id,
       name: w.name,
       prefix: w.prefix,
@@ -1562,22 +1654,65 @@ router.post(
     try {
       const { type, amount, requestDate, departmentId } = req.body || {};
       const targetDeptId = departmentId || req.user!.departmentId;
-      const targetDate = requestDate || new Date().toISOString().split('T')[0];
+      const targetDate = normalizeDbDate(requestDate) || new Date().toISOString().split('T')[0];
       const fy = getFiscalYear(targetDate);
+      const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
 
-      const deptRows = await dbQuery<{ request_prefix: string; work_group_id: string }>(
-        `SELECT request_prefix, work_group_id FROM departments WHERE id = ?`,
+      const deptRows = await dbQuery(
+        `SELECT * FROM departments WHERE id = ?`,
         [targetDeptId]
       );
-      const reqPrefix = deptRows[0]?.request_prefix?.trim() || 'สพ.';
+      const rawReqPrefix = deptRows[0]?.request_prefix || deptRows[0]?.doc_prefix;
+      const reqPrefix = String(rawReqPrefix || '').trim() || 'สพ.';
       const formattedReqPrefix = reqPrefix.endsWith('/') ? reqPrefix : `${reqPrefix}/`;
 
-      const seqRows = await dbQuery<{ current_seq: number }>(
-        `SELECT current_seq FROM document_sequences
-         WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ?`,
-        [fy, formattedReqPrefix]
-      );
-      const nextMasterSeq = (seqRows[0]?.current_seq ?? 0) + 1;
+      let storedMasterSeq = 0;
+      if (hasTable('document_sequences')) {
+        const seqRows = await dbQuery<{ current_seq: number }>(
+          `SELECT current_seq FROM document_sequences
+           WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ?`,
+          [fy, formattedReqPrefix]
+        );
+        storedMasterSeq = Number(seqRows[0]?.current_seq ?? 0);
+      }
+
+      const pattern = `${reqPrefix}%`;
+      const hasProcFy = hasColumn('procurements', 'fiscal_year');
+      const [rowsP, rowsC, rowsR] = await Promise.all([
+        hasProcFy
+          ? dbQuery<{ val: string }>(
+              `SELECT request_id AS val FROM procurements
+               WHERE request_id LIKE ?
+                 AND (request_date BETWEEN ? AND ? OR request_date BETWEEN ? AND ? OR fiscal_year = ?)`,
+              [pattern, start, end, thaiStart, thaiEnd, fy]
+            )
+          : dbQuery<{ val: string }>(
+              `SELECT request_id AS val FROM procurements
+               WHERE request_id LIKE ?
+                 AND (request_date BETWEEN ? AND ? OR request_date BETWEEN ? AND ?)`,
+              [pattern, start, end, thaiStart, thaiEnd]
+            ),
+        dbQuery<{ val: string }>(
+          `SELECT consideration_number AS val FROM considerations
+           WHERE consideration_number LIKE ?
+             AND (consideration_date BETWEEN ? AND ? OR consideration_date BETWEEN ? AND ?)`,
+          [pattern, start, end, thaiStart, thaiEnd]
+        ),
+        dbQuery<{ val: string }>(
+          `SELECT delivery_note_no AS val FROM receivings
+           WHERE delivery_note_no LIKE ?
+             AND (receive_date BETWEEN ? AND ? OR receive_date BETWEEN ? AND ?)`,
+          [pattern, start, end, thaiStart, thaiEnd]
+        ),
+      ]);
+
+      let maxMasterNum = 0;
+      for (const r of [...rowsP, ...rowsC, ...rowsR]) {
+        const n = parseMasterSequenceNumber(r.val);
+        if (n > maxMasterNum) maxMasterNum = n;
+      }
+
+      const nextMasterSeq = Math.max(maxMasterNum, storedMasterSeq) + 1;
       const previewRequestId = formatMasterSequenceNumber(formattedReqPrefix, nextMasterSeq);
 
       let previewOfficialNumber: string | null = null;
@@ -1594,16 +1729,50 @@ router.post(
           type || RecordType.PURCHASE,
           wgRows[0]?.prefix
         );
-        const offSeqRows = await dbQuery<{ current_seq: number }>(
-          `SELECT current_seq FROM document_sequences
-           WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
-          [
-            `OFFICIAL_${type || RecordType.PURCHASE}`,
-            fy,
-            `${wgId}:${resolvedWgPrefix}`,
-          ]
-        );
-        const nextOffSeq = (offSeqRows[0]?.current_seq ?? 0) + 1;
+
+        let storedOffSeq = 0;
+        if (hasTable('document_sequences')) {
+          const offSeqRows = await dbQuery<{ current_seq: number }>(
+            `SELECT current_seq FROM document_sequences
+             WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
+            [
+              `OFFICIAL_${type || RecordType.PURCHASE}`,
+              fy,
+              `${wgId}:${resolvedWgPrefix}`,
+            ]
+          );
+          storedOffSeq = Number(offSeqRows[0]?.current_seq ?? 0);
+        }
+
+        const offRows = hasProcFy
+          ? await dbQuery<{ official_number: string }>(
+              `SELECT p.official_number
+               FROM procurements p
+               LEFT JOIN departments d ON p.department_id = d.id
+               WHERE (d.work_group_id = ? OR ? = 'default_wg')
+                 AND p.type = ?
+                 AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)
+                 AND p.official_number LIKE ?`,
+              [wgId, wgId, type || RecordType.PURCHASE, start, end, thaiStart, thaiEnd, fy, `${resolvedWgPrefix}%`]
+            )
+          : await dbQuery<{ official_number: string }>(
+              `SELECT p.official_number
+               FROM procurements p
+               LEFT JOIN departments d ON p.department_id = d.id
+               WHERE (d.work_group_id = ? OR ? = 'default_wg')
+                 AND p.type = ?
+                 AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)
+                 AND p.official_number LIKE ?`,
+              [wgId, wgId, type || RecordType.PURCHASE, start, end, thaiStart, thaiEnd, `${resolvedWgPrefix}%`]
+            );
+
+        let maxOffNum = 0;
+        for (const r of offRows) {
+          const n = parseOfficialRunningNumber(r.official_number, resolvedWgPrefix);
+          if (n > maxOffNum) maxOffNum = n;
+        }
+
+        const nextOffSeq = Math.max(maxOffNum, storedOffSeq) + 1;
         previewOfficialNumber = formatOfficialNumber(
           type || RecordType.PURCHASE,
           resolvedWgPrefix,
@@ -1657,6 +1826,8 @@ router.post(
       return;
     }
 
+    const cleanRequestDate = normalizeDbDate(requestDate);
+
     // Parse nullable amount carefully: "" or null or undefined -> null; "0" or 0 -> 0.00
     let normalizedAmount: number | null = null;
     if (amount !== null && amount !== undefined && String(amount).trim() !== '') {
@@ -1679,7 +1850,7 @@ router.post(
           const chrono = await checkBackdatedChronologyTx(tx, {
             type,
             amount: normalizedAmount,
-            requestDate,
+            requestDate: cleanRequestDate,
             departmentId: targetDeptId,
           });
           if (!chrono.valid) {
@@ -1692,43 +1863,71 @@ router.post(
 
         const finalRequestId = await generateMasterSequenceTx(tx, {
           deptId: targetDeptId,
-          requestDate,
+          requestDate: cleanRequestDate,
         });
 
         const finalOfficialNumber = await generateOfficialNumberTx(tx, {
           type,
           amount: normalizedAmount,
-          requestDate,
+          requestDate: cleanRequestDate,
           departmentId: targetDeptId,
         });
 
-        const fy = getFiscalYear(requestDate);
+        const fy = getFiscalYear(cleanRequestDate);
         const newId = `proc_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
         const now = Date.now();
 
+        const procCols = [
+          'id',
+          'request_id',
+          'request_date',
+          'category',
+          'item_count',
+          'amount',
+          'company',
+          'remarks',
+          'official_number',
+          'type',
+          'department_id',
+          'created_by',
+          'created_at',
+        ];
+        const procVals: any[] = [
+          newId,
+          finalRequestId,
+          cleanRequestDate,
+          String(category).trim(),
+          Number(itemCount || 1),
+          normalizedAmount === null ? null : normalizedAmount.toFixed(2),
+          company ? String(company).trim() : '',
+          remarks ? String(remarks).trim() : '',
+          finalOfficialNumber,
+          type,
+          targetDeptId,
+          req.user!.id,
+          formatDbTimestamp('procurements', 'created_at', now),
+        ];
+
+        if (hasColumn('procurements', 'is_deleted')) {
+          procCols.push('is_deleted');
+          procVals.push(0);
+        }
+        if (hasColumn('procurements', 'is_locked')) {
+          procCols.push('is_locked');
+          procVals.push(0);
+        }
+        if (hasColumn('procurements', 'fiscal_year')) {
+          procCols.push('fiscal_year');
+          procVals.push(fy);
+        }
+        if (hasColumn('procurements', 'updated_at')) {
+          procCols.push('updated_at');
+          procVals.push(formatDbTimestamp('procurements', 'updated_at', now));
+        }
+
         await tx.execute(
-          `INSERT INTO procurements (
-            id, request_id, request_date, fiscal_year, category, item_count, amount,
-            company, remarks, official_number, type, department_id, created_by,
-            created_at, updated_at, is_deleted, is_locked
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
-          [
-            newId,
-            finalRequestId,
-            requestDate,
-            fy,
-            String(category).trim(),
-            Number(itemCount || 1),
-            normalizedAmount === null ? null : normalizedAmount.toFixed(2),
-            company ? String(company).trim() : '',
-            remarks ? String(remarks).trim() : '',
-            finalOfficialNumber,
-            type,
-            targetDeptId,
-            req.user!.id,
-            now,
-            now,
-          ]
+          `INSERT INTO procurements (${procCols.join(', ')}) VALUES (${procCols.map(() => '?').join(', ')})`,
+          procVals
         );
 
         let issuedConsiderationNumber: string | null = null;
@@ -1740,24 +1939,41 @@ router.post(
               : await generateMasterSequenceTx(tx, {
                   deptId: targetDeptId,
                   explicitPrefix: prefix,
-                  requestDate,
+                  requestDate: cleanRequestDate,
                 });
 
+          const consCols = [
+            'id',
+            'request_id',
+            'consideration_number',
+            'consideration_date',
+          ];
+          const consVals: any[] = [
+            `cons_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
+            finalRequestId,
+            issuedConsiderationNumber,
+            normalizeDbDate(considerationDate),
+          ];
+          if (hasColumn('considerations', 'procurement_id')) {
+            consCols.push('procurement_id');
+            consVals.push(newId);
+          }
+          if (hasColumn('considerations', 'created_by')) {
+            consCols.push('created_by');
+            consVals.push(req.user!.id);
+          }
+          if (hasColumn('considerations', 'created_at')) {
+            consCols.push('created_at');
+            consVals.push(formatDbTimestamp('considerations', 'created_at', now));
+          }
+          if (hasColumn('considerations', 'updated_at')) {
+            consCols.push('updated_at');
+            consVals.push(formatDbTimestamp('considerations', 'updated_at', now));
+          }
+
           await tx.execute(
-            `INSERT INTO considerations (
-              id, procurement_id, request_id, consideration_number, consideration_date,
-              created_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              `cons_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
-              newId,
-              finalRequestId,
-              issuedConsiderationNumber,
-              String(considerationDate).trim(),
-              req.user!.id,
-              now,
-              now,
-            ]
+            `INSERT INTO considerations (${consCols.join(', ')}) VALUES (${consCols.map(() => '?').join(', ')})`,
+            consVals
           );
         }
 
@@ -1770,24 +1986,41 @@ router.post(
               : await generateMasterSequenceTx(tx, {
                   deptId: targetDeptId,
                   explicitPrefix: prefix,
-                  requestDate,
+                  requestDate: cleanRequestDate,
                 });
 
+          const recvCols = [
+            'id',
+            'request_id',
+            'delivery_note_no',
+            'receive_date',
+          ];
+          const recvVals: any[] = [
+            `recv_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
+            finalRequestId,
+            issuedDeliveryNoteNo,
+            normalizeDbDate(receiveDate),
+          ];
+          if (hasColumn('receivings', 'procurement_id')) {
+            recvCols.push('procurement_id');
+            recvVals.push(newId);
+          }
+          if (hasColumn('receivings', 'created_by')) {
+            recvCols.push('created_by');
+            recvVals.push(req.user!.id);
+          }
+          if (hasColumn('receivings', 'created_at')) {
+            recvCols.push('created_at');
+            recvVals.push(formatDbTimestamp('receivings', 'created_at', now));
+          }
+          if (hasColumn('receivings', 'updated_at')) {
+            recvCols.push('updated_at');
+            recvVals.push(formatDbTimestamp('receivings', 'updated_at', now));
+          }
+
           await tx.execute(
-            `INSERT INTO receivings (
-              id, procurement_id, request_id, delivery_note_no, receive_date,
-              created_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              `recv_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
-              newId,
-              finalRequestId,
-              issuedDeliveryNoteNo,
-              String(receiveDate).trim(),
-              req.user!.id,
-              now,
-              now,
-            ]
+            `INSERT INTO receivings (${recvCols.join(', ')}) VALUES (${recvCols.map(() => '?').join(', ')})`,
+            recvVals
           );
         }
 
@@ -1881,7 +2114,7 @@ router.patch(
       }
       const current = existingRows[0];
 
-      if (Boolean(current.is_locked) && req.user!.role !== 'ADMIN') {
+      if (Boolean(Number(current.is_locked ?? 0)) && req.user!.role !== 'ADMIN') {
         res.status(403).json({
           success: false,
           message:
@@ -1924,7 +2157,8 @@ router.patch(
         }
       }
 
-      const nextRequestDate = body.requestDate ?? current.request_date;
+      const currentReqDate = normalizeDbDate(current.request_date);
+      const nextRequestDate = body.requestDate ? normalizeDbDate(body.requestDate) : currentReqDate;
       const nextCategory = body.category !== undefined ? String(body.category).trim() : current.category;
       const nextItemCount =
         body.itemCount !== undefined ? Number(body.itemCount) : Number(current.item_count);
@@ -1979,11 +2213,11 @@ router.patch(
           newValue: nextRemarks || '-',
         });
       }
-      if (current.request_date !== nextRequestDate) {
+      if (currentReqDate !== nextRequestDate) {
         changes.push({
           field: 'requestDate',
           label: 'วันที่คำขอ',
-          oldValue: current.request_date,
+          oldValue: currentReqDate,
           newValue: nextRequestDate,
         });
       }
@@ -2007,25 +2241,40 @@ router.patch(
           });
         }
 
+        const setClauses = [
+          'request_date = ?',
+          'category = ?',
+          'item_count = ?',
+          'amount = ?',
+          'company = ?',
+          'remarks = ?',
+          'official_number = ?',
+          'department_id = ?',
+        ];
+        const setParams: any[] = [
+          nextRequestDate,
+          nextCategory,
+          nextItemCount,
+          nextAmount === null ? null : nextAmount.toFixed(2),
+          nextCompany,
+          nextRemarks,
+          finalOfficial,
+          nextDeptId,
+        ];
+
+        if (hasColumn('procurements', 'fiscal_year')) {
+          setClauses.push('fiscal_year = ?');
+          setParams.push(nextFy);
+        }
+        if (hasColumn('procurements', 'updated_at')) {
+          setClauses.push('updated_at = ?');
+          setParams.push(formatDbTimestamp('procurements', 'updated_at', Date.now()));
+        }
+        setParams.push(recordId);
+
         await tx.execute(
-          `UPDATE procurements
-           SET request_date = ?, fiscal_year = ?, category = ?, item_count = ?,
-               amount = ?, company = ?, remarks = ?, official_number = ?,
-               department_id = ?, updated_at = ?
-           WHERE id = ?`,
-          [
-            nextRequestDate,
-            nextFy,
-            nextCategory,
-            nextItemCount,
-            nextAmount === null ? null : nextAmount.toFixed(2),
-            nextCompany,
-            nextRemarks,
-            finalOfficial,
-            nextDeptId,
-            Date.now(),
-            recordId,
-          ]
+          `UPDATE procurements SET ${setClauses.join(', ')} WHERE id = ?`,
+          setParams
         );
 
         return finalOfficial;
@@ -2071,7 +2320,8 @@ router.post(
         return;
       }
       const current = rows[0];
-      const targetLock = isLocked !== undefined ? Boolean(isLocked) : !Boolean(current.is_locked);
+      const targetLock =
+        isLocked !== undefined ? Boolean(isLocked) : !Boolean(Number(current.is_locked ?? 0));
 
       if (!targetLock && req.user!.role !== 'ADMIN') {
         res.status(403).json({
@@ -2089,18 +2339,30 @@ router.post(
           : 'ปลดล็อกรายการโดยผู้ดูแลระบบเพื่อปรับปรุงข้อมูล';
 
       const now = Date.now();
+      const setClauses = ['is_locked = ?'];
+      const setParams: any[] = [targetLock ? 1 : 0];
+
+      if (hasColumn('procurements', 'locked_at')) {
+        setClauses.push('locked_at = ?');
+        setParams.push(targetLock ? formatDbTimestamp('procurements', 'locked_at', now) : null);
+      }
+      if (hasColumn('procurements', 'locked_by')) {
+        setClauses.push('locked_by = ?');
+        setParams.push(targetLock ? req.user!.name : null);
+      }
+      if (hasColumn('procurements', 'lock_reason')) {
+        setClauses.push('lock_reason = ?');
+        setParams.push(cleanReason);
+      }
+      if (hasColumn('procurements', 'updated_at')) {
+        setClauses.push('updated_at = ?');
+        setParams.push(formatDbTimestamp('procurements', 'updated_at', now));
+      }
+      setParams.push(recordId);
+
       await dbExecute(
-        `UPDATE procurements
-         SET is_locked = ?, locked_at = ?, locked_by = ?, lock_reason = ?, updated_at = ?
-         WHERE id = ?`,
-        [
-          targetLock ? 1 : 0,
-          targetLock ? now : null,
-          targetLock ? req.user!.name : null,
-          cleanReason,
-          now,
-          recordId,
-        ]
+        `UPDATE procurements SET ${setClauses.join(', ')} WHERE id = ?`,
+        setParams
       );
 
       await writeAuditLog({
@@ -2145,7 +2407,7 @@ router.delete(
       }
       const current = rows[0];
 
-      if (Boolean(current.is_locked) && req.user!.role !== 'ADMIN') {
+      if (Boolean(Number(current.is_locked ?? 0)) && req.user!.role !== 'ADMIN') {
         res.status(403).json({
           success: false,
           message: 'รายการนี้ถูกล็อกข้อมูล ไม่อนุญาตให้ลบ ยกเว้นผู้ดูแลระบบ (ADMIN)',
@@ -2166,11 +2428,30 @@ router.delete(
       }
 
       const now = Date.now();
+      const setClauses = ['is_deleted = 1'];
+      const setParams: any[] = [];
+
+      if (hasColumn('procurements', 'deleted_at')) {
+        setClauses.push('deleted_at = ?');
+        setParams.push(formatDbTimestamp('procurements', 'deleted_at', now));
+      }
+      if (hasColumn('procurements', 'deleted_by')) {
+        setClauses.push('deleted_by = ?');
+        setParams.push(req.user!.name);
+      }
+      if (hasColumn('procurements', 'delete_reason')) {
+        setClauses.push('delete_reason = ?');
+        setParams.push(String(reason));
+      }
+      if (hasColumn('procurements', 'updated_at')) {
+        setClauses.push('updated_at = ?');
+        setParams.push(formatDbTimestamp('procurements', 'updated_at', now));
+      }
+      setParams.push(recordId);
+
       await dbExecute(
-        `UPDATE procurements
-         SET is_deleted = 1, deleted_at = ?, deleted_by = ?, delete_reason = ?, updated_at = ?
-         WHERE id = ?`,
-        [now, req.user!.name, String(reason), now, recordId]
+        `UPDATE procurements SET ${setClauses.join(', ')} WHERE id = ?`,
+        setParams
       );
 
       await writeAuditLog({
@@ -2209,11 +2490,26 @@ router.post(
       }
       const current = rows[0];
 
+      const setClauses = ['is_deleted = 0'];
+      const setParams: any[] = [];
+      if (hasColumn('procurements', 'deleted_at')) {
+        setClauses.push('deleted_at = NULL');
+      }
+      if (hasColumn('procurements', 'deleted_by')) {
+        setClauses.push('deleted_by = NULL');
+      }
+      if (hasColumn('procurements', 'delete_reason')) {
+        setClauses.push('delete_reason = NULL');
+      }
+      if (hasColumn('procurements', 'updated_at')) {
+        setClauses.push('updated_at = ?');
+        setParams.push(formatDbTimestamp('procurements', 'updated_at', Date.now()));
+      }
+      setParams.push(recordId);
+
       await dbExecute(
-        `UPDATE procurements
-         SET is_deleted = 0, deleted_at = NULL, deleted_by = NULL, delete_reason = NULL, updated_at = ?
-         WHERE id = ?`,
-        [Date.now(), recordId]
+        `UPDATE procurements SET ${setClauses.join(', ')} WHERE id = ?`,
+        setParams
       );
 
       await writeAuditLog({
@@ -2263,10 +2559,17 @@ router.delete(
       }
 
       // Check policy: by default protect records that already have official PO/HO number or receiving report
-      const recvRows = await dbQuery(
-        `SELECT id FROM receivings WHERE procurement_id = ?`,
-        [recordId]
-      );
+      const hasConsProcId = hasColumn('considerations', 'procurement_id');
+      const hasRecvProcId = hasColumn('receivings', 'procurement_id');
+      const recvRows = hasRecvProcId
+        ? await dbQuery(
+            `SELECT id FROM receivings WHERE procurement_id = ? OR request_id = ?`,
+            [recordId, current.request_id]
+          )
+        : await dbQuery(
+            `SELECT id FROM receivings WHERE request_id = ?`,
+            [current.request_id]
+          );
       if (recvRows.length > 0 || current.official_number) {
         res.status(409).json({
           success: false,
@@ -2277,8 +2580,26 @@ router.delete(
       }
 
       await withTransaction(async (tx) => {
-        await tx.execute(`DELETE FROM considerations WHERE procurement_id = ?`, [recordId]);
-        await tx.execute(`DELETE FROM receivings WHERE procurement_id = ?`, [recordId]);
+        if (hasConsProcId) {
+          await tx.execute(
+            `DELETE FROM considerations WHERE procurement_id = ? OR request_id = ?`,
+            [recordId, current.request_id]
+          );
+        } else {
+          await tx.execute(`DELETE FROM considerations WHERE request_id = ?`, [
+            current.request_id,
+          ]);
+        }
+        if (hasRecvProcId) {
+          await tx.execute(
+            `DELETE FROM receivings WHERE procurement_id = ? OR request_id = ?`,
+            [recordId, current.request_id]
+          );
+        } else {
+          await tx.execute(`DELETE FROM receivings WHERE request_id = ?`, [
+            current.request_id,
+          ]);
+        }
         await tx.execute(`DELETE FROM procurements WHERE id = ?`, [recordId]);
       });
 
@@ -2314,7 +2635,7 @@ router.get('/procurements/:id/history', requireAuth, async (req: Request, res: R
       success: true,
       history: logs.map((l) => ({
         id: l.id,
-        timestamp: Number(l.timestamp),
+        timestamp: parseDbTimestamp(l.timestamp),
         userId: l.user_id,
         userName: l.user_name,
         action: l.action,
@@ -2356,6 +2677,8 @@ router.put(
       return;
     }
 
+    const cleanConsDate = normalizeDbDate(considerationDate);
+
     try {
       const procRows = await dbQuery(`SELECT * FROM procurements WHERE id = ?`, [
         procurementId,
@@ -2365,8 +2688,9 @@ router.put(
         return;
       }
       const proc = procRows[0];
+      const cleanProcReqDate = normalizeDbDate(proc.request_date);
 
-      if (Boolean(proc.is_locked) && req.user!.role !== 'ADMIN') {
+      if (Boolean(Number(proc.is_locked ?? 0)) && req.user!.role !== 'ADMIN') {
         res.status(403).json({
           success: false,
           message: 'รายการนี้ถูกล็อกข้อมูล ไม่อนุญาตให้แก้ไขผลพิจารณา',
@@ -2374,19 +2698,24 @@ router.put(
         return;
       }
 
-      if (String(considerationDate) < String(proc.request_date)) {
+      if (cleanConsDate < cleanProcReqDate) {
         res.status(400).json({
           success: false,
-          message: `วันที่พิจารณา (${considerationDate}) ต้องไม่ย้อนหลังกว่าวันที่คำขอ (${proc.request_date})`,
+          message: `วันที่พิจารณา (${cleanConsDate}) ต้องไม่ย้อนหลังกว่าวันที่คำขอ (${cleanProcReqDate})`,
         });
         return;
       }
 
       const result = await withTransaction(async (tx) => {
-        const existing = await tx.query(
-          `SELECT * FROM considerations WHERE procurement_id = ?`,
-          [procurementId]
-        );
+        const hasConsProcId = hasColumn('considerations', 'procurement_id');
+        const existing = hasConsProcId
+          ? await tx.query(
+              `SELECT * FROM considerations WHERE procurement_id = ? OR (procurement_id IS NULL AND request_id = ?)`,
+              [procurementId, proc.request_id]
+            )
+          : await tx.query(`SELECT * FROM considerations WHERE request_id = ?`, [
+              proc.request_id,
+            ]);
 
         let finalNumber = considerationNumber ? String(considerationNumber).trim() : '';
         if (!finalNumber) {
@@ -2397,43 +2726,70 @@ router.put(
             finalNumber = await generateMasterSequenceTx(tx, {
               deptId: proc.department_id,
               explicitPrefix: prefix,
-              requestDate: proc.request_date,
+              requestDate: cleanProcReqDate,
             });
           }
         }
 
         const now = Date.now();
         if (existing.length > 0) {
+          const setClauses = ['consideration_number = ?', 'consideration_date = ?'];
+          const setParams: any[] = [finalNumber, cleanConsDate];
+          if (hasConsProcId) {
+            setClauses.push('procurement_id = ?');
+            setParams.push(procurementId);
+          }
+          if (hasColumn('considerations', 'updated_at')) {
+            setClauses.push('updated_at = ?');
+            setParams.push(formatDbTimestamp('considerations', 'updated_at', now));
+          }
+          setParams.push(existing[0].id);
+
           await tx.execute(
-            `UPDATE considerations
-             SET consideration_number = ?, consideration_date = ?, updated_at = ?
-             WHERE procurement_id = ?`,
-            [finalNumber, String(considerationDate).trim(), now, procurementId]
+            `UPDATE considerations SET ${setClauses.join(', ')} WHERE id = ?`,
+            setParams
           );
         } else {
+          const consCols = [
+            'id',
+            'request_id',
+            'consideration_number',
+            'consideration_date',
+          ];
+          const consVals: any[] = [
+            `cons_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            proc.request_id,
+            finalNumber,
+            cleanConsDate,
+          ];
+          if (hasConsProcId) {
+            consCols.push('procurement_id');
+            consVals.push(procurementId);
+          }
+          if (hasColumn('considerations', 'created_by')) {
+            consCols.push('created_by');
+            consVals.push(req.user!.id);
+          }
+          if (hasColumn('considerations', 'created_at')) {
+            consCols.push('created_at');
+            consVals.push(formatDbTimestamp('considerations', 'created_at', now));
+          }
+          if (hasColumn('considerations', 'updated_at')) {
+            consCols.push('updated_at');
+            consVals.push(formatDbTimestamp('considerations', 'updated_at', now));
+          }
+
           await tx.execute(
-            `INSERT INTO considerations (
-              id, procurement_id, request_id, consideration_number, consideration_date,
-              created_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              `cons_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-              procurementId,
-              proc.request_id,
-              finalNumber,
-              String(considerationDate).trim(),
-              req.user!.id,
-              now,
-              now,
-            ]
+            `INSERT INTO considerations (${consCols.join(', ')}) VALUES (${consCols.map(() => '?').join(', ')})`,
+            consVals
           );
         }
 
         return {
           considerationNumber: finalNumber,
-          considerationDate: String(considerationDate).trim(),
+          considerationDate: cleanConsDate,
           oldNumber: existing[0]?.consideration_number || null,
-          oldDate: existing[0]?.consideration_date || null,
+          oldDate: existing[0]?.consideration_date ? normalizeDbDate(existing[0].consideration_date) : null,
         };
       });
 
@@ -2490,6 +2846,8 @@ router.put(
       return;
     }
 
+    const cleanRecvDate = normalizeDbDate(receiveDate);
+
     try {
       const procRows = await dbQuery(`SELECT * FROM procurements WHERE id = ?`, [
         procurementId,
@@ -2499,8 +2857,9 @@ router.put(
         return;
       }
       const proc = procRows[0];
+      const cleanProcReqDate = normalizeDbDate(proc.request_date);
 
-      if (Boolean(proc.is_locked) && req.user!.role !== 'ADMIN') {
+      if (Boolean(Number(proc.is_locked ?? 0)) && req.user!.role !== 'ADMIN') {
         res.status(403).json({
           success: false,
           message: 'รายการนี้ถูกล็อกข้อมูล ไม่อนุญาตให้แก้ไขข้อมูลการตรวจรับ',
@@ -2508,19 +2867,24 @@ router.put(
         return;
       }
 
-      if (String(receiveDate) < String(proc.request_date)) {
+      if (cleanRecvDate < cleanProcReqDate) {
         res.status(400).json({
           success: false,
-          message: `วันที่ตรวจรับ (${receiveDate}) ต้องไม่ย้อนหลังกว่าวันที่คำขอ (${proc.request_date})`,
+          message: `วันที่ตรวจรับ (${cleanRecvDate}) ต้องไม่ย้อนหลังกว่าวันที่คำขอ (${cleanProcReqDate})`,
         });
         return;
       }
 
       const result = await withTransaction(async (tx) => {
-        const existing = await tx.query(
-          `SELECT * FROM receivings WHERE procurement_id = ?`,
-          [procurementId]
-        );
+        const hasRecvProcId = hasColumn('receivings', 'procurement_id');
+        const existing = hasRecvProcId
+          ? await tx.query(
+              `SELECT * FROM receivings WHERE procurement_id = ? OR (procurement_id IS NULL AND request_id = ?)`,
+              [procurementId, proc.request_id]
+            )
+          : await tx.query(`SELECT * FROM receivings WHERE request_id = ?`, [
+              proc.request_id,
+            ]);
 
         let finalNumber = deliveryNoteNo ? String(deliveryNoteNo).trim() : '';
         if (!finalNumber) {
@@ -2531,43 +2895,70 @@ router.put(
             finalNumber = await generateMasterSequenceTx(tx, {
               deptId: proc.department_id,
               explicitPrefix: prefix,
-              requestDate: proc.request_date,
+              requestDate: cleanProcReqDate,
             });
           }
         }
 
         const now = Date.now();
         if (existing.length > 0) {
+          const setClauses = ['delivery_note_no = ?', 'receive_date = ?'];
+          const setParams: any[] = [finalNumber, cleanRecvDate];
+          if (hasRecvProcId) {
+            setClauses.push('procurement_id = ?');
+            setParams.push(procurementId);
+          }
+          if (hasColumn('receivings', 'updated_at')) {
+            setClauses.push('updated_at = ?');
+            setParams.push(formatDbTimestamp('receivings', 'updated_at', now));
+          }
+          setParams.push(existing[0].id);
+
           await tx.execute(
-            `UPDATE receivings
-             SET delivery_note_no = ?, receive_date = ?, updated_at = ?
-             WHERE procurement_id = ?`,
-            [finalNumber, String(receiveDate).trim(), now, procurementId]
+            `UPDATE receivings SET ${setClauses.join(', ')} WHERE id = ?`,
+            setParams
           );
         } else {
+          const recvCols = [
+            'id',
+            'request_id',
+            'delivery_note_no',
+            'receive_date',
+          ];
+          const recvVals: any[] = [
+            `recv_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            proc.request_id,
+            finalNumber,
+            cleanRecvDate,
+          ];
+          if (hasRecvProcId) {
+            recvCols.push('procurement_id');
+            recvVals.push(procurementId);
+          }
+          if (hasColumn('receivings', 'created_by')) {
+            recvCols.push('created_by');
+            recvVals.push(req.user!.id);
+          }
+          if (hasColumn('receivings', 'created_at')) {
+            recvCols.push('created_at');
+            recvVals.push(formatDbTimestamp('receivings', 'created_at', now));
+          }
+          if (hasColumn('receivings', 'updated_at')) {
+            recvCols.push('updated_at');
+            recvVals.push(formatDbTimestamp('receivings', 'updated_at', now));
+          }
+
           await tx.execute(
-            `INSERT INTO receivings (
-              id, procurement_id, request_id, delivery_note_no, receive_date,
-              created_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              `recv_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-              procurementId,
-              proc.request_id,
-              finalNumber,
-              String(receiveDate).trim(),
-              req.user!.id,
-              now,
-              now,
-            ]
+            `INSERT INTO receivings (${recvCols.join(', ')}) VALUES (${recvCols.map(() => '?').join(', ')})`,
+            recvVals
           );
         }
 
         return {
           deliveryNoteNo: finalNumber,
-          receiveDate: String(receiveDate).trim(),
+          receiveDate: cleanRecvDate,
           oldNumber: existing[0]?.delivery_note_no || null,
-          oldDate: existing[0]?.receive_date || null,
+          oldDate: existing[0]?.receive_date ? normalizeDbDate(existing[0].receive_date) : null,
         };
       });
 
@@ -2626,7 +3017,7 @@ router.get('/work-groups', requireAuth, async (_req: Request, res: Response) => 
       id: w.id,
       name: w.name,
       prefix: w.prefix || '',
-      isActive: Boolean(w.is_active),
+      isActive: w.is_active === null || w.is_active === undefined ? true : Boolean(Number(w.is_active)),
       referenceCount: refMap.get(w.id) || 0,
     }))
   );
@@ -2644,17 +3035,28 @@ router.post(
     }
     const newId = id || `wg_${Date.now()}`;
     const now = Date.now();
+    const cols = ['id', 'name', 'prefix'];
+    const vals: any[] = [
+      newId,
+      String(name).trim(),
+      prefix ? String(prefix).trim() : '',
+    ];
+    if (hasColumn('work_groups', 'is_active')) {
+      cols.push('is_active');
+      vals.push(isActive !== false ? 1 : 0);
+    }
+    if (hasColumn('work_groups', 'created_at')) {
+      cols.push('created_at');
+      vals.push(formatDbTimestamp('work_groups', 'created_at', now));
+    }
+    if (hasColumn('work_groups', 'updated_at')) {
+      cols.push('updated_at');
+      vals.push(formatDbTimestamp('work_groups', 'updated_at', now));
+    }
+
     await dbExecute(
-      `INSERT INTO work_groups (id, name, prefix, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [
-        newId,
-        String(name).trim(),
-        prefix ? String(prefix).trim() : '',
-        isActive !== false ? 1 : 0,
-        now,
-        now,
-      ]
+      `INSERT INTO work_groups (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+      vals
     );
     await writeAuditLog({
       userId: req.user!.id,
@@ -2683,18 +3085,21 @@ router.patch(
       updates.push('prefix = ?');
       params.push(String(prefix).trim());
     }
-    if (isActive !== undefined) {
+    if (isActive !== undefined && hasColumn('work_groups', 'is_active')) {
       updates.push('is_active = ?');
       params.push(isActive ? 1 : 0);
     }
-    updates.push('updated_at = ?');
-    params.push(Date.now());
-    params.push(req.params.id);
-
-    await dbExecute(
-      `UPDATE work_groups SET ${updates.join(', ')} WHERE id = ?`,
-      params
-    );
+    if (hasColumn('work_groups', 'updated_at')) {
+      updates.push('updated_at = ?');
+      params.push(formatDbTimestamp('work_groups', 'updated_at', Date.now()));
+    }
+    if (updates.length > 0) {
+      params.push(req.params.id);
+      await dbExecute(
+        `UPDATE work_groups SET ${updates.join(', ')} WHERE id = ?`,
+        params
+      );
+    }
     await writeAuditLog({
       userId: req.user!.id,
       userName: req.user!.name,
@@ -2747,9 +3152,9 @@ router.get('/departments', requireAuth, async (_req: Request, res: Response) => 
       id: d.id,
       name: d.name,
       prefix: d.prefix || '',
-      requestPrefix: d.request_prefix || '',
+      requestPrefix: d.request_prefix || d.doc_prefix || '',
       workGroupId: d.work_group_id || '',
-      isActive: Boolean(d.is_active),
+      isActive: d.is_active === null || d.is_active === undefined ? true : Boolean(Number(d.is_active)),
       referenceCount: refMap.get(d.id) || 0,
     }))
   );
@@ -2770,19 +3175,37 @@ router.post(
     }
     const newId = id || `dept_${Date.now()}`;
     const now = Date.now();
+    const cols = ['id', 'name', 'prefix', 'work_group_id'];
+    const vals: any[] = [
+      newId,
+      String(name).trim(),
+      prefix ? String(prefix).trim() : '',
+      String(workGroupId),
+    ];
+    if (hasColumn('departments', 'request_prefix')) {
+      cols.push('request_prefix');
+      vals.push(requestPrefix ? String(requestPrefix).trim() : 'สพ.');
+    }
+    if (hasColumn('departments', 'doc_prefix')) {
+      cols.push('doc_prefix');
+      vals.push(requestPrefix ? String(requestPrefix).trim() : 'สพ.');
+    }
+    if (hasColumn('departments', 'is_active')) {
+      cols.push('is_active');
+      vals.push(isActive !== false ? 1 : 0);
+    }
+    if (hasColumn('departments', 'created_at')) {
+      cols.push('created_at');
+      vals.push(formatDbTimestamp('departments', 'created_at', now));
+    }
+    if (hasColumn('departments', 'updated_at')) {
+      cols.push('updated_at');
+      vals.push(formatDbTimestamp('departments', 'updated_at', now));
+    }
+
     await dbExecute(
-      `INSERT INTO departments (id, name, prefix, request_prefix, work_group_id, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        newId,
-        String(name).trim(),
-        prefix ? String(prefix).trim() : '',
-        requestPrefix ? String(requestPrefix).trim() : 'สพ.',
-        String(workGroupId),
-        isActive !== false ? 1 : 0,
-        now,
-        now,
-      ]
+      `INSERT INTO departments (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+      vals
     );
     await writeAuditLog({
       userId: req.user!.id,
@@ -2812,22 +3235,31 @@ router.patch(
       params.push(String(prefix).trim());
     }
     if (requestPrefix !== undefined) {
-      updates.push('request_prefix = ?');
-      params.push(String(requestPrefix).trim());
+      if (hasColumn('departments', 'request_prefix')) {
+        updates.push('request_prefix = ?');
+        params.push(String(requestPrefix).trim());
+      }
+      if (hasColumn('departments', 'doc_prefix')) {
+        updates.push('doc_prefix = ?');
+        params.push(String(requestPrefix).trim());
+      }
     }
     if (workGroupId !== undefined) {
       updates.push('work_group_id = ?');
       params.push(String(workGroupId));
     }
-    if (isActive !== undefined) {
+    if (isActive !== undefined && hasColumn('departments', 'is_active')) {
       updates.push('is_active = ?');
       params.push(isActive ? 1 : 0);
     }
-    updates.push('updated_at = ?');
-    params.push(Date.now());
-    params.push(req.params.id);
-
-    await dbExecute(`UPDATE departments SET ${updates.join(', ')} WHERE id = ?`, params);
+    if (hasColumn('departments', 'updated_at')) {
+      updates.push('updated_at = ?');
+      params.push(formatDbTimestamp('departments', 'updated_at', Date.now()));
+    }
+    if (updates.length > 0) {
+      params.push(req.params.id);
+      await dbExecute(`UPDATE departments SET ${updates.join(', ')} WHERE id = ?`, params);
+    }
     await writeAuditLog({
       userId: req.user!.id,
       userName: req.user!.name,
@@ -2844,6 +3276,7 @@ router.delete(
   requireAuth,
   requireRole(['ADMIN']),
   async (req: Request, res: Response) => {
+    const hasCatDept = hasColumn('procurement_categories', 'department_id');
     const [procRefs, userRefs, catRefs] = await Promise.all([
       dbQuery<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM procurements WHERE department_id = ?`,
@@ -2853,10 +3286,12 @@ router.delete(
         `SELECT COUNT(*) AS cnt FROM users WHERE department_id = ?`,
         [req.params.id]
       ),
-      dbQuery<{ cnt: number }>(
-        `SELECT COUNT(*) AS cnt FROM procurement_categories WHERE department_id = ?`,
-        [req.params.id]
-      ),
+      hasCatDept
+        ? dbQuery<{ cnt: number }>(
+            `SELECT COUNT(*) AS cnt FROM procurement_categories WHERE department_id = ?`,
+            [req.params.id]
+          )
+        : Promise.resolve([{ cnt: 0 }]),
     ]);
     const totalRefs =
       Number(procRefs[0]?.cnt || 0) +
@@ -2887,7 +3322,7 @@ router.get('/categories', requireAuth, async (_req: Request, res: Response) => {
       id: c.id,
       name: c.name,
       departmentId: c.department_id || '',
-      isActive: Boolean(c.is_active),
+      isActive: c.is_active === null || c.is_active === undefined ? true : Boolean(Number(c.is_active)),
       referenceCount: refMap.get(c.name) || 0,
     }))
   );
@@ -2905,17 +3340,28 @@ router.post(
     }
     const newId = id || `cat_${Date.now()}`;
     const now = Date.now();
+    const cols = ['id', 'name'];
+    const vals: any[] = [newId, String(name).trim()];
+    if (hasColumn('procurement_categories', 'department_id')) {
+      cols.push('department_id');
+      vals.push(departmentId || 'dept_1');
+    }
+    if (hasColumn('procurement_categories', 'is_active')) {
+      cols.push('is_active');
+      vals.push(isActive !== false ? 1 : 0);
+    }
+    if (hasColumn('procurement_categories', 'created_at')) {
+      cols.push('created_at');
+      vals.push(formatDbTimestamp('procurement_categories', 'created_at', now));
+    }
+    if (hasColumn('procurement_categories', 'updated_at')) {
+      cols.push('updated_at');
+      vals.push(formatDbTimestamp('procurement_categories', 'updated_at', now));
+    }
+
     await dbExecute(
-      `INSERT INTO procurement_categories (id, name, department_id, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [
-        newId,
-        String(name).trim(),
-        departmentId || 'dept_1',
-        isActive !== false ? 1 : 0,
-        now,
-        now,
-      ]
+      `INSERT INTO procurement_categories (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+      vals
     );
     await writeAuditLog({
       userId: req.user!.id,
@@ -2940,22 +3386,25 @@ router.patch(
       updates.push('name = ?');
       params.push(String(name).trim());
     }
-    if (departmentId !== undefined) {
+    if (departmentId !== undefined && hasColumn('procurement_categories', 'department_id')) {
       updates.push('department_id = ?');
       params.push(String(departmentId));
     }
-    if (isActive !== undefined) {
+    if (isActive !== undefined && hasColumn('procurement_categories', 'is_active')) {
       updates.push('is_active = ?');
       params.push(isActive ? 1 : 0);
     }
-    updates.push('updated_at = ?');
-    params.push(Date.now());
-    params.push(req.params.id);
-
-    await dbExecute(
-      `UPDATE procurement_categories SET ${updates.join(', ')} WHERE id = ?`,
-      params
-    );
+    if (hasColumn('procurement_categories', 'updated_at')) {
+      updates.push('updated_at = ?');
+      params.push(formatDbTimestamp('procurement_categories', 'updated_at', Date.now()));
+    }
+    if (updates.length > 0) {
+      params.push(req.params.id);
+      await dbExecute(
+        `UPDATE procurement_categories SET ${updates.join(', ')} WHERE id = ?`,
+        params
+      );
+    }
     res.json({ success: true });
   }
 );
@@ -2979,10 +3428,19 @@ router.delete(
     );
     if ((refs[0]?.cnt ?? 0) > 0) {
       // Soft-deactivate instead of hard delete when referenced
-      await dbExecute(
-        `UPDATE procurement_categories SET is_active = 0, updated_at = ? WHERE id = ?`,
-        [Date.now(), req.params.id]
-      );
+      if (hasColumn('procurement_categories', 'is_active')) {
+        if (hasColumn('procurement_categories', 'updated_at')) {
+          await dbExecute(
+            `UPDATE procurement_categories SET is_active = 0, updated_at = ? WHERE id = ?`,
+            [formatDbTimestamp('procurement_categories', 'updated_at', Date.now()), req.params.id]
+          );
+        } else {
+          await dbExecute(
+            `UPDATE procurement_categories SET is_active = 0 WHERE id = ?`,
+            [req.params.id]
+          );
+        }
+      }
       res.json({
         success: true,
         deactivatedOnly: true,
@@ -3005,28 +3463,27 @@ router.get(
   requireAuth,
   requireRole(['ADMIN']),
   async (_req: Request, res: Response) => {
-    const users = await dbQuery(
-      `SELECT id, username, name, email, role, department_id, status,
-              provider_id, position, license_no, approved_by, approved_at, created_at, updated_at
-       FROM users ORDER BY created_at DESC`
-    );
+    const users = await dbQuery(`SELECT * FROM users ORDER BY created_at DESC`);
     res.json(
-      users.map((u) => ({
-        id: u.id,
-        username: u.username,
-        name: u.name,
-        email: u.email || '',
-        role: u.role,
-        departmentId: u.department_id || '',
-        status: u.status,
-        providerId: u.provider_id,
-        position: u.position,
-        licenseNo: u.license_no,
-        approvedBy: u.approved_by,
-        approvedAt: u.approved_at ? Number(u.approved_at) : null,
-        createdAt: Number(u.created_at),
-        updatedAt: Number(u.updated_at || u.created_at),
-      }))
+      users.map((u) => {
+        const createdAtMs = parseDbTimestamp(u.created_at);
+        return {
+          id: u.id,
+          username: u.username,
+          name: u.name,
+          email: u.email || '',
+          role: u.role || 'USER',
+          departmentId: u.department_id || '',
+          status: u.status ? String(u.status).toUpperCase() : 'ACTIVE',
+          providerId: u.provider_id ?? null,
+          position: u.position ?? null,
+          licenseNo: u.license_no ?? null,
+          approvedBy: u.approved_by ?? null,
+          approvedAt: u.approved_at ? parseDbTimestamp(u.approved_at) : null,
+          createdAt: createdAtMs,
+          updatedAt: parseDbTimestamp(u.updated_at) || createdAtMs,
+        };
+      })
     );
   }
 );
@@ -3062,28 +3519,54 @@ router.post(
     const now = Date.now();
     const hashed = bcrypt.hashSync(String(password).trim(), 10);
 
+    const cols = ['id', 'username', 'password', 'name', 'role', 'department_id', 'status'];
+    const vals: any[] = [
+      newId,
+      String(username).trim(),
+      hashed,
+      String(name).trim(),
+      role || 'USER',
+      departmentId || 'dept_1',
+      status || 'ACTIVE',
+    ];
+
+    if (hasColumn('users', 'email')) {
+      cols.push('email');
+      vals.push(email ? String(email).trim() : '');
+    }
+
+    if (hasColumn('users', 'provider_id')) {
+      cols.push('provider_id');
+      vals.push(providerId || null);
+    }
+    if (hasColumn('users', 'position')) {
+      cols.push('position');
+      vals.push(position || null);
+    }
+    if (hasColumn('users', 'license_no')) {
+      cols.push('license_no');
+      vals.push(licenseNo || null);
+    }
+    if (hasColumn('users', 'approved_by')) {
+      cols.push('approved_by');
+      vals.push(req.user!.id);
+    }
+    if (hasColumn('users', 'approved_at')) {
+      cols.push('approved_at');
+      vals.push(formatDbTimestamp('users', 'approved_at', now));
+    }
+    if (hasColumn('users', 'created_at')) {
+      cols.push('created_at');
+      vals.push(formatDbTimestamp('users', 'created_at', now));
+    }
+    if (hasColumn('users', 'updated_at')) {
+      cols.push('updated_at');
+      vals.push(formatDbTimestamp('users', 'updated_at', now));
+    }
+
     await dbExecute(
-      `INSERT INTO users (
-        id, username, password, name, email, role, department_id, status,
-        provider_id, position, license_no, approved_by, approved_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        newId,
-        String(username).trim(),
-        hashed,
-        String(name).trim(),
-        email ? String(email).trim() : '',
-        role || 'USER',
-        departmentId || 'dept_1',
-        status || 'ACTIVE',
-        providerId || null,
-        position || null,
-        licenseNo || null,
-        req.user!.id,
-        now,
-        now,
-        now,
-      ]
+      `INSERT INTO users (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+      vals
     );
 
     await writeAuditLog({
@@ -3113,15 +3596,16 @@ router.patch(
       return;
     }
     const targetUser = targetRows[0];
+    const targetUserStatus = targetUser.status ? String(targetUser.status).toUpperCase() : 'ACTIVE';
 
     // Guard against removing or suspending the last active ADMIN
     if (
       targetUser.role === 'ADMIN' &&
-      targetUser.status === 'ACTIVE' &&
+      targetUserStatus === 'ACTIVE' &&
       ((role && role !== 'ADMIN') || (status && status !== 'ACTIVE'))
     ) {
       const activeAdmins = await dbQuery<{ cnt: number }>(
-        `SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND status = 'ACTIVE'`
+        `SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND (status = 'ACTIVE' OR status IS NULL)`
       );
       if ((activeAdmins[0]?.cnt ?? 0) <= 1) {
         res.status(409).json({
@@ -3142,7 +3626,7 @@ router.patch(
       params.push(String(name).trim());
       changes.push({ field: 'name', label: 'ชื่อ-สกุล', oldValue: targetUser.name, newValue: name });
     }
-    if (email !== undefined && email !== targetUser.email) {
+    if (email !== undefined && email !== targetUser.email && hasColumn('users', 'email')) {
       updates.push('email = ?');
       params.push(String(email).trim());
     }
@@ -3161,26 +3645,33 @@ router.patch(
         newValue: departmentId,
       });
     }
-    if (status !== undefined && status !== targetUser.status) {
+    if (status !== undefined && status !== targetUserStatus) {
       updates.push('status = ?');
       params.push(status);
-      changes.push({ field: 'status', label: 'สถานะ', oldValue: targetUser.status, newValue: status });
+      changes.push({ field: 'status', label: 'สถานะ', oldValue: targetUserStatus, newValue: status });
       if (status === 'SUSPENDED') {
-        await dbExecute(`UPDATE sessions SET revoked_at = ? WHERE user_id = ?`, [
-          Date.now(),
-          targetId,
-        ]);
+        const now = Date.now();
+        if (hasTable('sessions')) {
+          await dbExecute(`UPDATE sessions SET revoked_at = ? WHERE user_id = ?`, [
+            formatDbTimestamp('sessions', 'revoked_at', now),
+            targetId,
+          ]);
+        } else {
+          for (const mem of legacyMemorySessions.values()) {
+            if (mem.user_id === targetId) mem.revoked_at = now;
+          }
+        }
       }
     }
-    if (position !== undefined) {
+    if (position !== undefined && hasColumn('users', 'position')) {
       updates.push('position = ?');
       params.push(position);
     }
-    if (providerId !== undefined) {
+    if (providerId !== undefined && hasColumn('users', 'provider_id')) {
       updates.push('provider_id = ?');
       params.push(providerId);
     }
-    if (licenseNo !== undefined) {
+    if (licenseNo !== undefined && hasColumn('users', 'license_no')) {
       updates.push('license_no = ?');
       params.push(licenseNo);
     }
@@ -3202,11 +3693,15 @@ router.patch(
       });
     }
 
-    updates.push('updated_at = ?');
-    params.push(Date.now());
-    params.push(targetId);
+    if (hasColumn('users', 'updated_at')) {
+      updates.push('updated_at = ?');
+      params.push(formatDbTimestamp('users', 'updated_at', Date.now()));
+    }
 
-    await dbExecute(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
+    if (updates.length > 0) {
+      params.push(targetId);
+      await dbExecute(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
+    }
 
     await writeAuditLog({
       userId: req.user!.id,
@@ -3227,9 +3722,7 @@ router.get(
   requireRole(['ADMIN']),
   async (_req: Request, res: Response) => {
     const pending = await dbQuery(
-      `SELECT id, username, name, email, role, department_id, status,
-              provider_id, position, license_no, created_at
-       FROM users WHERE status = 'PENDING' ORDER BY created_at DESC`
+      `SELECT * FROM users WHERE status = 'PENDING' ORDER BY created_at DESC`
     );
     res.json(
       pending.map((u) => ({
@@ -3237,13 +3730,13 @@ router.get(
         username: u.username,
         name: u.name,
         email: u.email || '',
-        role: u.role,
+        role: u.role || 'USER',
         departmentId: u.department_id || '',
         status: u.status,
-        providerId: u.provider_id,
-        position: u.position,
-        licenseNo: u.license_no,
-        createdAt: Number(u.created_at),
+        providerId: u.provider_id ?? null,
+        position: u.position ?? null,
+        licenseNo: u.license_no ?? null,
+        createdAt: parseDbTimestamp(u.created_at),
       }))
     );
   }
@@ -3263,9 +3756,26 @@ router.post(
     }
     const now = Date.now();
     const assignedRole = role || rows[0].role || 'USER';
+    const setClauses = [`status = 'ACTIVE'`, 'role = ?'];
+    const setParams: any[] = [assignedRole];
+
+    if (hasColumn('users', 'approved_by')) {
+      setClauses.push('approved_by = ?');
+      setParams.push(req.user!.id);
+    }
+    if (hasColumn('users', 'approved_at')) {
+      setClauses.push('approved_at = ?');
+      setParams.push(formatDbTimestamp('users', 'approved_at', now));
+    }
+    if (hasColumn('users', 'updated_at')) {
+      setClauses.push('updated_at = ?');
+      setParams.push(formatDbTimestamp('users', 'updated_at', now));
+    }
+    setParams.push(targetId);
+
     await dbExecute(
-      `UPDATE users SET status = 'ACTIVE', role = ?, approved_by = ?, approved_at = ?, updated_at = ? WHERE id = ?`,
-      [assignedRole, req.user!.id, now, now, targetId]
+      `UPDATE users SET ${setClauses.join(', ')} WHERE id = ?`,
+      setParams
     );
     await writeAuditLog({
       userId: req.user!.id,
@@ -3290,10 +3800,17 @@ router.post(
       res.status(404).json({ success: false, message: 'ไม่พบคำขอสมัครสมาชิก' });
       return;
     }
-    await dbExecute(
-      `UPDATE users SET status = 'SUSPENDED', updated_at = ? WHERE id = ?`,
-      [Date.now(), targetId]
-    );
+    if (hasColumn('users', 'updated_at')) {
+      await dbExecute(
+        `UPDATE users SET status = 'SUSPENDED', updated_at = ? WHERE id = ?`,
+        [formatDbTimestamp('users', 'updated_at', Date.now()), targetId]
+      );
+    } else {
+      await dbExecute(
+        `UPDATE users SET status = 'SUSPENDED' WHERE id = ?`,
+        [targetId]
+      );
+    }
     await writeAuditLog({
       userId: req.user!.id,
       userName: req.user!.name,
@@ -3340,7 +3857,7 @@ router.get(
       res.json(
         logs.map((l) => ({
           id: l.id,
-          timestamp: Number(l.timestamp),
+          timestamp: parseDbTimestamp(l.timestamp),
           userId: l.user_id,
           userName: l.user_name,
           action: l.action,
@@ -3362,11 +3879,16 @@ router.get(
 
 router.get('/settings', requireAuth, async (_req: Request, res: Response) => {
   try {
-    const rows = await dbQuery<{ setting_key: string; setting_value: string }>(
-      `SELECT setting_key, setting_value FROM app_settings`
-    );
     const settings: Record<string, string> = {};
-    for (const r of rows) settings[r.setting_key] = r.setting_value;
+    for (const [k, v] of legacyMemorySettings.entries()) {
+      settings[k] = v;
+    }
+    if (hasTable('app_settings')) {
+      const rows = await dbQuery<{ setting_key: string; setting_value: string }>(
+        `SELECT setting_key, setting_value FROM app_settings`
+      );
+      for (const r of rows) settings[r.setting_key] = r.setting_value;
+    }
     res.json({ success: true, settings });
   } catch (err: any) {
     res.status(500).json({
@@ -3390,20 +3912,23 @@ router.put(
       }
       const now = Date.now();
       for (const [k, v] of Object.entries(settings)) {
-        const existing = await dbQuery(
-          `SELECT setting_key FROM app_settings WHERE setting_key = ?`,
-          [k]
-        );
-        if (existing.length > 0) {
-          await dbExecute(
-            `UPDATE app_settings SET setting_value = ?, updated_at = ?, updated_by = ? WHERE setting_key = ?`,
-            [String(v), now, req.user!.id, k]
+        legacyMemorySettings.set(k, String(v));
+        if (hasTable('app_settings')) {
+          const existing = await dbQuery(
+            `SELECT setting_key FROM app_settings WHERE setting_key = ?`,
+            [k]
           );
-        } else {
-          await dbExecute(
-            `INSERT INTO app_settings (setting_key, setting_value, updated_at, updated_by) VALUES (?, ?, ?, ?)`,
-            [k, String(v), now, req.user!.id]
-          );
+          if (existing.length > 0) {
+            await dbExecute(
+              `UPDATE app_settings SET setting_value = ?, updated_at = ?, updated_by = ? WHERE setting_key = ?`,
+              [String(v), formatDbTimestamp('app_settings', 'updated_at', now), req.user!.id, k]
+            );
+          } else {
+            await dbExecute(
+              `INSERT INTO app_settings (setting_key, setting_value, updated_at, updated_by) VALUES (?, ?, ?, ?)`,
+              [k, String(v), formatDbTimestamp('app_settings', 'updated_at', now), req.user!.id]
+            );
+          }
         }
       }
       await writeAuditLog({
@@ -3425,7 +3950,7 @@ router.put(
 
 // ============================================================================
 // 9. ระบบสำรองและกู้คืนข้อมูลฝั่งเซิร์ฟเวอร์พร้อมตรวจสอบ SHA-256 Checksum (/backups)
-//    - สร้างไฟล์สำรองข้อมูล .json เก็บไว้ที่โฟลเดอร์ /data/backups
+//    - สร้างไฟล์สำรองข้อมูล .json เก็บไว้ที่โฟลเดอร์สำรองข้อมูล
 //    - คำนวณค่า Hash SHA-256 เพื่อรับรองความถูกต้องของข้อมูลก่อนกู้คืนทุกครั้ง
 // ============================================================================
 
@@ -3469,18 +3994,24 @@ function resolveSafeBackupFilePath(filename: string): string {
   return resolved;
 }
 
+const legacyMemoryBackups = new Map<string, any>();
+
 router.get(
   '/backups',
   requireAuth,
   requireRole(['ADMIN']),
   async (_req: Request, res: Response) => {
     try {
+      if (!hasTable('backup_history')) {
+        res.json(Array.from(legacyMemoryBackups.values()).sort((a, b) => b.createdAt - a.createdAt));
+        return;
+      }
       const rows = await dbQuery(`SELECT * FROM backup_history ORDER BY created_at DESC`);
       res.json(
         rows.map((b) => ({
           id: b.id,
           filename: b.filename,
-          createdAt: Number(b.created_at),
+          createdAt: parseDbTimestamp(b.created_at),
           createdBy: b.created_by,
           checksumSha256: b.checksum_sha256,
           sizeBytes: Number(b.size_bytes),
@@ -3511,7 +4042,7 @@ router.post(
         workGroups,
         departments,
         categories,
-        users,
+        rawUsers,
         procurements,
         considerations,
         receivings,
@@ -3522,16 +4053,16 @@ router.post(
         dbQuery(`SELECT * FROM work_groups`),
         dbQuery(`SELECT * FROM departments`),
         dbQuery(`SELECT * FROM procurement_categories`),
-        dbQuery(
-          `SELECT id, username, name, email, role, department_id, status, provider_id, position, license_no, created_at, updated_at FROM users`
-        ),
+        dbQuery(`SELECT * FROM users`),
         dbQuery(`SELECT * FROM procurements`),
         dbQuery(`SELECT * FROM considerations`),
         dbQuery(`SELECT * FROM receivings`),
         dbQuery(`SELECT * FROM audit_logs`),
-        dbQuery(`SELECT * FROM document_sequences`),
-        dbQuery(`SELECT * FROM app_settings`),
+        hasTable('document_sequences') ? dbQuery(`SELECT * FROM document_sequences`) : Promise.resolve([]),
+        hasTable('app_settings') ? dbQuery(`SELECT * FROM app_settings`) : Promise.resolve([]),
       ]);
+
+      const users = rawUsers.map(({ password: _pw, ...rest }) => rest);
 
       const counts = {
         workGroups: workGroups.length,
@@ -3586,21 +4117,36 @@ router.post(
       fs.writeFileSync(filePath, serialized, 'utf8');
       const sizeBytes = Buffer.byteLength(serialized, 'utf8');
 
-      await dbExecute(
-        `INSERT INTO backup_history (
-          id, filename, created_at, created_by, checksum_sha256, size_bytes, record_counts, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          backupId,
-          filename,
-          now,
-          req.user!.name,
-          checksumSha256,
-          sizeBytes,
-          JSON.stringify(counts),
-          notes || 'สำรองข้อมูลมาตรฐานฝั่งเซิร์ฟเวอร์ (Verified Checksum)',
-        ]
-      );
+      const backupSummary = {
+        id: backupId,
+        filename,
+        createdAt: now,
+        createdBy: req.user!.name,
+        checksumSha256,
+        sizeBytes,
+        recordCounts: counts,
+        notes: notes || 'สำรองข้อมูลมาตรฐานฝั่งเซิร์ฟเวอร์ (Verified Checksum)',
+      };
+
+      if (hasTable('backup_history')) {
+        await dbExecute(
+          `INSERT INTO backup_history (
+            id, filename, created_at, created_by, checksum_sha256, size_bytes, record_counts, notes
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            backupId,
+            filename,
+            formatDbTimestamp('backup_history', 'created_at', now),
+            req.user!.name,
+            checksumSha256,
+            sizeBytes,
+            JSON.stringify(counts),
+            notes || 'สำรองข้อมูลมาตรฐานฝั่งเซิร์ฟเวอร์ (Verified Checksum)',
+          ]
+        );
+      } else {
+        legacyMemoryBackups.set(backupId, backupSummary);
+      }
 
       await writeAuditLog({
         userId: req.user!.id,
@@ -3612,16 +4158,7 @@ router.post(
 
       res.status(201).json({
         success: true,
-        backup: {
-          id: backupId,
-          filename,
-          createdAt: now,
-          createdBy: req.user!.name,
-          checksumSha256,
-          sizeBytes,
-          recordCounts: counts,
-          notes: notes || 'สำรองข้อมูลมาตรฐานฝั่งเซิร์ฟเวอร์ (Verified Checksum)',
-        },
+        backup: backupSummary,
         payload: fullEnvelope,
       });
     } catch (err: any) {
@@ -3639,12 +4176,19 @@ router.get(
   requireRole(['ADMIN']),
   async (req: Request, res: Response) => {
     try {
-      const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [req.params.id]);
-      if (rows.length === 0) {
+      let filename = '';
+      if (hasTable('backup_history')) {
+        const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [req.params.id]);
+        if (rows.length > 0) filename = rows[0].filename;
+      } else {
+        const mem = legacyMemoryBackups.get(req.params.id);
+        if (mem) filename = mem.filename;
+      }
+      if (!filename) {
         res.status(404).json({ success: false, message: 'ไม่พบประวัติไฟล์สำรองข้อมูล' });
         return;
       }
-      const filePath = resolveSafeBackupFilePath(rows[0].filename);
+      const filePath = resolveSafeBackupFilePath(filename);
       if (!fs.existsSync(filePath)) {
         res.status(404).json({ success: false, message: 'ไม่พบไฟล์สำรองข้อมูลบนดิสก์เซิร์ฟเวอร์' });
         return;
@@ -3652,7 +4196,7 @@ router.get(
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${path.basename(rows[0].filename)}"`
+        `attachment; filename="${path.basename(filename)}"`
       );
       res.send(fs.readFileSync(filePath, 'utf8'));
     } catch (err: any) {
@@ -3688,9 +4232,16 @@ router.post(
       }
 
       if (!targetEnvelope && backupId) {
-        const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
-        if (rows.length > 0) {
-          const filePath = resolveSafeBackupFilePath(rows[0].filename);
+        let filename = '';
+        if (hasTable('backup_history')) {
+          const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
+          if (rows.length > 0) filename = rows[0].filename;
+        } else {
+          const mem = legacyMemoryBackups.get(backupId);
+          if (mem) filename = mem.filename;
+        }
+        if (filename) {
+          const filePath = resolveSafeBackupFilePath(filename);
           if (fs.existsSync(filePath)) {
             const rawFile = fs.readFileSync(filePath, 'utf8');
             if (!rawFile || !rawFile.trim()) {
@@ -3784,9 +4335,16 @@ router.post(
 
     if (!targetEnvelope && backupId) {
       try {
-        const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
-        if (rows.length > 0) {
-          const filePath = resolveSafeBackupFilePath(rows[0].filename);
+        let filename = '';
+        if (hasTable('backup_history')) {
+          const rows = await dbQuery(`SELECT * FROM backup_history WHERE id = ?`, [backupId]);
+          if (rows.length > 0) filename = rows[0].filename;
+        } else {
+          const mem = legacyMemoryBackups.get(backupId);
+          if (mem) filename = mem.filename;
+        }
+        if (filename) {
+          const filePath = resolveSafeBackupFilePath(filename);
           if (fs.existsSync(filePath)) {
             const rawFile = fs.readFileSync(filePath, 'utf8');
             if (!rawFile || !rawFile.trim()) {
@@ -3844,17 +4402,24 @@ router.post(
         for (const wg of d.workGroups || []) {
           const exists = await tx.query(`SELECT id FROM work_groups WHERE id = ?`, [wg.id]);
           if (exists.length === 0) {
+            const cols = ['id', 'name', 'prefix', 'is_active'];
+            const vals: any[] = [
+              wg.id,
+              wg.name,
+              wg.prefix || '',
+              wg.is_active ?? (wg.isActive ? 1 : 0),
+            ];
+            if (hasColumn('work_groups', 'created_at')) {
+              cols.push('created_at');
+              vals.push(formatDbTimestamp('work_groups', 'created_at', wg.created_at || now));
+            }
+            if (hasColumn('work_groups', 'updated_at')) {
+              cols.push('updated_at');
+              vals.push(formatDbTimestamp('work_groups', 'updated_at', now));
+            }
             await tx.execute(
-              `INSERT INTO work_groups (id, name, prefix, is_active, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)`,
-              [
-                wg.id,
-                wg.name,
-                wg.prefix || '',
-                wg.is_active ?? (wg.isActive ? 1 : 0),
-                wg.created_at || now,
-                now,
-              ]
+              `INSERT INTO work_groups (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+              vals
             );
           }
         }
@@ -3862,19 +4427,26 @@ router.post(
         for (const dept of d.departments || []) {
           const exists = await tx.query(`SELECT id FROM departments WHERE id = ?`, [dept.id]);
           if (exists.length === 0) {
+            const cols = ['id', 'name', 'prefix', 'request_prefix', 'work_group_id', 'is_active'];
+            const vals: any[] = [
+              dept.id,
+              dept.name,
+              dept.prefix || '',
+              dept.request_prefix ?? dept.requestPrefix ?? 'สพ.',
+              dept.work_group_id ?? dept.workGroupId ?? 'wg_1',
+              dept.is_active ?? (dept.isActive ? 1 : 0),
+            ];
+            if (hasColumn('departments', 'created_at')) {
+              cols.push('created_at');
+              vals.push(formatDbTimestamp('departments', 'created_at', dept.created_at || now));
+            }
+            if (hasColumn('departments', 'updated_at')) {
+              cols.push('updated_at');
+              vals.push(formatDbTimestamp('departments', 'updated_at', now));
+            }
             await tx.execute(
-              `INSERT INTO departments (id, name, prefix, request_prefix, work_group_id, is_active, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                dept.id,
-                dept.name,
-                dept.prefix || '',
-                dept.request_prefix ?? dept.requestPrefix ?? 'สพ.',
-                dept.work_group_id ?? dept.workGroupId ?? 'wg_1',
-                dept.is_active ?? (dept.isActive ? 1 : 0),
-                dept.created_at || now,
-                now,
-              ]
+              `INSERT INTO departments (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+              vals
             );
           }
         }
@@ -3885,24 +4457,31 @@ router.post(
             [cat.id]
           );
           if (exists.length === 0) {
+            const cols = ['id', 'name', 'department_id', 'is_active'];
+            const vals: any[] = [
+              cat.id,
+              cat.name,
+              cat.department_id ?? cat.departmentId ?? 'dept_1',
+              cat.is_active ?? (cat.isActive ? 1 : 0),
+            ];
+            if (hasColumn('procurement_categories', 'created_at')) {
+              cols.push('created_at');
+              vals.push(formatDbTimestamp('procurement_categories', 'created_at', cat.created_at || now));
+            }
+            if (hasColumn('procurement_categories', 'updated_at')) {
+              cols.push('updated_at');
+              vals.push(formatDbTimestamp('procurement_categories', 'updated_at', now));
+            }
             await tx.execute(
-              `INSERT INTO procurement_categories (id, name, department_id, is_active, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)`,
-              [
-                cat.id,
-                cat.name,
-                cat.department_id ?? cat.departmentId ?? 'dept_1',
-                cat.is_active ?? (cat.isActive ? 1 : 0),
-                cat.created_at || now,
-                now,
-              ]
+              `INSERT INTO procurement_categories (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+              vals
             );
           }
         }
 
         for (const p of d.procurements || []) {
           const reqId = p.request_id ?? p.requestId;
-          const reqDate = p.request_date ?? p.requestDate;
+          const reqDate = normalizeDbDate(p.request_date ?? p.requestDate);
           const fy = p.fiscal_year ?? p.fiscalYear ?? getFiscalYear(reqDate);
           const amt =
             p.amount === null || p.amount === undefined || p.amount === ''
@@ -3911,57 +4490,93 @@ router.post(
 
           const exists = await tx.query(`SELECT id FROM procurements WHERE id = ?`, [p.id]);
           if (exists.length > 0) {
+            const setClauses = [
+              'request_id = ?',
+              'request_date = ?',
+              'category = ?',
+              'item_count = ?',
+              'amount = ?',
+              'company = ?',
+              'remarks = ?',
+              'official_number = ?',
+              'type = ?',
+              'department_id = ?',
+              'is_deleted = ?',
+              'is_locked = ?',
+            ];
+            const setParams: any[] = [
+              reqId,
+              reqDate,
+              p.category || '',
+              Number(p.item_count ?? p.itemCount ?? 1),
+              amt,
+              p.company || '',
+              p.remarks || '',
+              p.official_number ?? p.officialNumber ?? null,
+              p.type || 'PURCHASE',
+              p.department_id ?? p.departmentId ?? 'dept_1',
+              p.is_deleted ?? (p.isDeleted ? 1 : 0),
+              p.is_locked ?? (p.isLocked ? 1 : 0),
+            ];
+            if (hasColumn('procurements', 'fiscal_year')) {
+              setClauses.push('fiscal_year = ?');
+              setParams.push(fy);
+            }
+            if (hasColumn('procurements', 'updated_at')) {
+              setClauses.push('updated_at = ?');
+              setParams.push(formatDbTimestamp('procurements', 'updated_at', now));
+            }
+            setParams.push(p.id);
             await tx.execute(
-              `UPDATE procurements
-               SET request_id = ?, request_date = ?, fiscal_year = ?, category = ?,
-                   item_count = ?, amount = ?, company = ?, remarks = ?,
-                   official_number = ?, type = ?, department_id = ?,
-                   is_deleted = ?, is_locked = ?, updated_at = ?
-               WHERE id = ?`,
-              [
-                reqId,
-                reqDate,
-                fy,
-                p.category || '',
-                Number(p.item_count ?? p.itemCount ?? 1),
-                amt,
-                p.company || '',
-                p.remarks || '',
-                p.official_number ?? p.officialNumber ?? null,
-                p.type || 'PURCHASE',
-                p.department_id ?? p.departmentId ?? 'dept_1',
-                p.is_deleted ?? (p.isDeleted ? 1 : 0),
-                p.is_locked ?? (p.isLocked ? 1 : 0),
-                now,
-                p.id,
-              ]
+              `UPDATE procurements SET ${setClauses.join(', ')} WHERE id = ?`,
+              setParams
             );
           } else {
+            const cols = [
+              'id',
+              'request_id',
+              'request_date',
+              'category',
+              'item_count',
+              'amount',
+              'company',
+              'remarks',
+              'official_number',
+              'type',
+              'department_id',
+              'created_by',
+              'created_at',
+              'is_deleted',
+              'is_locked',
+            ];
+            const vals: any[] = [
+              p.id,
+              reqId,
+              reqDate,
+              p.category || '',
+              Number(p.item_count ?? p.itemCount ?? 1),
+              amt,
+              p.company || '',
+              p.remarks || '',
+              p.official_number ?? p.officialNumber ?? null,
+              p.type || 'PURCHASE',
+              p.department_id ?? p.departmentId ?? 'dept_1',
+              p.created_by ?? p.createdBy ?? req.user!.id,
+              formatDbTimestamp('procurements', 'created_at', p.created_at ?? p.createdAt ?? now),
+              p.is_deleted ?? (p.isDeleted ? 1 : 0),
+              p.is_locked ?? (p.isLocked ? 1 : 0),
+            ];
+            if (hasColumn('procurements', 'fiscal_year')) {
+              cols.push('fiscal_year');
+              vals.push(fy);
+            }
+            if (hasColumn('procurements', 'updated_at')) {
+              cols.push('updated_at');
+              vals.push(formatDbTimestamp('procurements', 'updated_at', now));
+            }
             await tx.execute(
-              `INSERT INTO procurements (
-                id, request_id, request_date, fiscal_year, category, item_count, amount,
-                company, remarks, official_number, type, department_id, created_by,
-                created_at, updated_at, is_deleted, is_locked
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                p.id,
-                reqId,
-                reqDate,
-                fy,
-                p.category || '',
-                Number(p.item_count ?? p.itemCount ?? 1),
-                amt,
-                p.company || '',
-                p.remarks || '',
-                p.official_number ?? p.officialNumber ?? null,
-                p.type || 'PURCHASE',
-                p.department_id ?? p.departmentId ?? 'dept_1',
-                p.created_by ?? p.createdBy ?? req.user!.id,
-                p.created_at ?? p.createdAt ?? now,
-                now,
-                p.is_deleted ?? (p.isDeleted ? 1 : 0),
-                p.is_locked ?? (p.isLocked ? 1 : 0),
-              ]
+              `INSERT INTO procurements (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+              vals
             );
           }
         }
@@ -3974,21 +4589,29 @@ router.post(
             [procId]
           );
           if (exists.length === 0) {
+            const cols = ['id', 'procurement_id', 'request_id', 'consideration_number', 'consideration_date'];
+            const vals: any[] = [
+              c.id || `cons_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              procId,
+              c.request_id ?? c.requestId,
+              c.consideration_number ?? c.considerationNumber,
+              normalizeDbDate(c.consideration_date ?? c.considerationDate),
+            ];
+            if (hasColumn('considerations', 'created_by')) {
+              cols.push('created_by');
+              vals.push(c.created_by || req.user!.id);
+            }
+            if (hasColumn('considerations', 'created_at')) {
+              cols.push('created_at');
+              vals.push(formatDbTimestamp('considerations', 'created_at', c.created_at || now));
+            }
+            if (hasColumn('considerations', 'updated_at')) {
+              cols.push('updated_at');
+              vals.push(formatDbTimestamp('considerations', 'updated_at', now));
+            }
             await tx.execute(
-              `INSERT INTO considerations (
-                id, procurement_id, request_id, consideration_number, consideration_date,
-                created_by, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                c.id || `cons_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-                procId,
-                c.request_id ?? c.requestId,
-                c.consideration_number ?? c.considerationNumber,
-                c.consideration_date ?? c.considerationDate,
-                c.created_by || req.user!.id,
-                c.created_at || now,
-                now,
-              ]
+              `INSERT INTO considerations (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+              vals
             );
           }
         }
@@ -4001,47 +4624,69 @@ router.post(
             [procId]
           );
           if (exists.length === 0) {
+            const cols = ['id', 'procurement_id', 'request_id', 'delivery_note_no', 'receive_date'];
+            const vals: any[] = [
+              r.id || `recv_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              procId,
+              r.request_id ?? r.requestId,
+              r.delivery_note_no ?? r.deliveryNoteNo,
+              normalizeDbDate(r.receive_date ?? r.receiveDate),
+            ];
+            if (hasColumn('receivings', 'created_by')) {
+              cols.push('created_by');
+              vals.push(r.created_by || req.user!.id);
+            }
+            if (hasColumn('receivings', 'created_at')) {
+              cols.push('created_at');
+              vals.push(formatDbTimestamp('receivings', 'created_at', r.created_at || now));
+            }
+            if (hasColumn('receivings', 'updated_at')) {
+              cols.push('updated_at');
+              vals.push(formatDbTimestamp('receivings', 'updated_at', now));
+            }
             await tx.execute(
-              `INSERT INTO receivings (
-                id, procurement_id, request_id, delivery_note_no, receive_date,
-                created_by, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                r.id || `recv_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-                procId,
-                r.request_id ?? r.requestId,
-                r.delivery_note_no ?? r.deliveryNoteNo,
-                r.receive_date ?? r.receiveDate,
-                r.created_by || req.user!.id,
-                r.created_at || now,
-                now,
-              ]
+              `INSERT INTO receivings (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+              vals
             );
           }
         }
 
-        for (const seq of d.sequences || []) {
-          const existingSeq = await tx.query<{ current_seq: number }>(
-            `SELECT current_seq FROM document_sequences
-             WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
-            [seq.scope_type, seq.fiscal_year, seq.scope_key]
-          );
-          if (existingSeq.length > 0) {
-            const maxSeq = Math.max(
-              Number(existingSeq[0].current_seq),
-              Number(seq.current_seq)
-            );
-            await tx.execute(
-              `UPDATE document_sequences SET current_seq = ?, updated_at = ?
+        if (hasTable('document_sequences')) {
+          for (const seq of d.sequences || []) {
+            const existingSeq = await tx.query<{ current_seq: number }>(
+              `SELECT current_seq FROM document_sequences
                WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
-              [maxSeq, now, seq.scope_type, seq.fiscal_year, seq.scope_key]
+              [seq.scope_type, seq.fiscal_year, seq.scope_key]
             );
-          } else {
-            await tx.execute(
-              `INSERT INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
-               VALUES (?, ?, ?, ?, ?)`,
-              [seq.scope_type, seq.fiscal_year, seq.scope_key, seq.current_seq, now]
-            );
+            if (existingSeq.length > 0) {
+              const maxSeq = Math.max(
+                Number(existingSeq[0].current_seq),
+                Number(seq.current_seq)
+              );
+              await tx.execute(
+                `UPDATE document_sequences SET current_seq = ?, updated_at = ?
+                 WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
+                [
+                  maxSeq,
+                  formatDbTimestamp('document_sequences', 'updated_at', now),
+                  seq.scope_type,
+                  seq.fiscal_year,
+                  seq.scope_key,
+                ]
+              );
+            } else {
+              await tx.execute(
+                `INSERT INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
+                 VALUES (?, ?, ?, ?, ?)`,
+                [
+                  seq.scope_type,
+                  seq.fiscal_year,
+                  seq.scope_key,
+                  seq.current_seq,
+                  formatDbTimestamp('document_sequences', 'updated_at', now),
+                ]
+              );
+            }
           }
         }
       });

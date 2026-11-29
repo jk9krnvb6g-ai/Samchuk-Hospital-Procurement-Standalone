@@ -28,6 +28,7 @@ import {
 } from '../backend/app';
 import {
   checkBackdatedChronologyTx,
+  closeDatabase,
   connectDatabaseOnly,
   dbExecute,
   dbQuery,
@@ -1223,3 +1224,315 @@ describe('Part 3: Production Hardening, HTTPS Single-Port, Fail-Closed Frontend 
     expect(fs.existsSync(path.resolve(process.cwd(), 'logs'))).toBe(false);
   });
 });
+
+describe('Part 4: Legacy 8-Table Schema Compatibility & Fail-Closed Core Integrity Suite (SAM-DEV V1.1)', () => {
+  it('starts up and operates end-to-end on the exact 8-table Legacy Schema (database.sql) without the 21 extended columns or 4 supplemental tables, while preserving Fail-Closed validation on core blockers', async () => {
+    // Only run the raw 8-table DDL simulation on SQLite engine (or verify active engine compatibility)
+    if (getActiveDbEngine() !== 'sqlite') {
+      const report = await validateDatabaseCompatibility();
+      expect(report.compatible).toBe(true);
+      expect(report.criticalBlockers).toHaveLength(0);
+      return;
+    }
+
+    const prevAutoMigrate = process.env.AUTO_MIGRATE;
+    const prevSkipSeed = process.env.SKIP_INITIAL_SEED;
+    const prevSqlitePath = process.env.PROCUREMENT_SQLITE_PATH;
+
+    try {
+      process.env.AUTO_MIGRATE = 'false';
+      process.env.SKIP_INITIAL_SEED = 'true';
+      process.env.PROCUREMENT_SQLITE_PATH = ':memory:';
+
+      // 1. Close previous connection and connect a fresh in-memory database without auto-migrating or seeding
+      await closeDatabase();
+      await connectDatabaseOnly();
+
+      // 2. Create ONLY the 8 Legacy Tables from database.sql / upgrade_database.sql
+      //    - No 21 extended columns (no created_at/updated_at on work_groups/departments/categories,
+      //      no fiscal_year/updated_at/delete_reason/lock_reason on procurements,
+      //      no provider_id/position/license_no/approved_by/approved_at/updated_at on users,
+      //      no created_by/created_at/updated_at on considerations, no created_by/updated_at on receivings)
+      //    - Legacy nullable columns (IS_NULLABLE = YES)
+      //    - No 4 supplemental tables (no document_sequences, no sessions, no app_settings, no backup_history)
+      //    - No secondary or unique indexes
+      await dbExecute(`
+        CREATE TABLE work_groups (
+          id VARCHAR(50) PRIMARY KEY,
+          name VARCHAR(255),
+          prefix VARCHAR(50)
+        )
+      `);
+      await dbExecute(`
+        CREATE TABLE departments (
+          id VARCHAR(50) PRIMARY KEY,
+          name VARCHAR(255),
+          prefix VARCHAR(50),
+          doc_prefix VARCHAR(100),
+          po_prefix VARCHAR(50),
+          work_group_id VARCHAR(50)
+        )
+      `);
+      await dbExecute(`
+        CREATE TABLE procurement_categories (
+          id VARCHAR(50) PRIMARY KEY,
+          name VARCHAR(255)
+        )
+      `);
+      await dbExecute(`
+        CREATE TABLE users (
+          id VARCHAR(50) PRIMARY KEY,
+          username VARCHAR(100),
+          password VARCHAR(255),
+          name VARCHAR(255),
+          role VARCHAR(50),
+          department_id VARCHAR(50),
+          work_group_id VARCHAR(50),
+          status VARCHAR(50),
+          created_at BIGINT
+        )
+      `);
+      await dbExecute(`
+        CREATE TABLE procurements (
+          id VARCHAR(50) PRIMARY KEY,
+          request_id VARCHAR(100),
+          request_date DATE,
+          category VARCHAR(100),
+          item_count INT,
+          amount DECIMAL(15, 2) NULL,
+          company VARCHAR(255),
+          remarks TEXT,
+          official_number VARCHAR(100) NULL,
+          type VARCHAR(50),
+          department_id VARCHAR(50),
+          created_by VARCHAR(50),
+          created_at BIGINT,
+          is_deleted TINYINT(1) DEFAULT 0,
+          is_locked TINYINT(1) DEFAULT 0
+        )
+      `);
+      await dbExecute(`
+        CREATE TABLE considerations (
+          id VARCHAR(50) PRIMARY KEY,
+          procurement_id VARCHAR(50) NULL,
+          request_id VARCHAR(100),
+          consideration_number VARCHAR(100),
+          consideration_date DATE
+        )
+      `);
+      await dbExecute(`
+        CREATE TABLE receivings (
+          id VARCHAR(50) PRIMARY KEY,
+          procurement_id VARCHAR(50) NULL,
+          request_id VARCHAR(100),
+          delivery_note_no VARCHAR(100),
+          receive_date DATE,
+          created_at TIMESTAMP
+        )
+      `);
+      await dbExecute(`
+        CREATE TABLE audit_logs (
+          id VARCHAR(50) PRIMARY KEY,
+          timestamp BIGINT,
+          user_id VARCHAR(50),
+          user_name VARCHAR(255),
+          action VARCHAR(50),
+          record_id VARCHAR(50),
+          request_id VARCHAR(100),
+          details TEXT,
+          changes LONGTEXT
+        )
+      `);
+
+      // Seed existing legacy master & transaction records
+      await dbExecute(
+        `INSERT INTO work_groups (id, name, prefix) VALUES ('wg_1', 'กลุ่มงานบริหารทั่วไป', 'บท.')`
+      );
+      await dbExecute(
+        `INSERT INTO departments (id, name, prefix, doc_prefix, po_prefix, work_group_id)
+         VALUES ('dept_1', 'งานพัสดุ', 'พด', 'สพ ๐๐๓๓.๐๖/๑/๒/', 'พด.', 'wg_1')`
+      );
+      await dbExecute(
+        `INSERT INTO procurement_categories (id, name) VALUES ('cat_1', 'วัสดุสำนักงาน')`
+      );
+      // Insert legacy users with plaintext passwords (as stored in legacy database.sql)
+      await dbExecute(
+        `INSERT INTO users (id, username, password, name, role, department_id, work_group_id, status, created_at)
+         VALUES ('usr_legacy_admin', 'admin', 'Samchuk@2570', 'ผู้ดูแลระบบ Legacy', 'ADMIN', 'dept_1', 'wg_1', 'APPROVED', 1730000000000)`
+      );
+      await dbExecute(
+        `INSERT INTO users (id, username, password, name, role, department_id, work_group_id, status, created_at)
+         VALUES ('usr_legacy_officer', 'officer', 'Officer@2570', 'เจ้าหน้าที่พัสดุ Legacy', 'USER', 'dept_1', 'wg_1', 'APPROVED', 1730000000000)`
+      );
+      // Insert an existing legacy procurement record + consideration & receiving linked ONLY by request_id (procurement_id IS NULL)
+      await dbExecute(
+        `INSERT INTO procurements (id, request_id, request_date, category, item_count, amount, company, remarks, official_number, type, department_id, created_by, created_at, is_deleted, is_locked)
+         VALUES ('proc_legacy_1', 'สพ ๐๐๓๓.๐๖/๑/๒/๑๐', '2026-11-01', 'วัสดุสำนักงาน', 2, 12500.50, 'บริษัท พัสดุเดิม จำกัด', 'ข้อมูลเดิมจากระบบ Legacy', 'บท. 5/2570', 'PURCHASE', 'dept_1', 'usr_legacy_officer', 1730419200000, 0, 0)`
+      );
+      await dbExecute(
+        `INSERT INTO considerations (id, procurement_id, request_id, consideration_number, consideration_date)
+         VALUES ('cons_legacy_1', NULL, 'สพ ๐๐๓๓.๐๖/๑/๒/๑๐', 'สพ ๐๐๓๓.๐๖/๑/๒/๑๑', '2026-11-02')`
+      );
+      await dbExecute(
+        `INSERT INTO receivings (id, procurement_id, request_id, delivery_note_no, receive_date, created_at)
+         VALUES ('recv_legacy_1', NULL, 'สพ ๐๐๓๓.๐๖/๑/๒/๑๐', 'สพ ๐๐๓๓.๐๖/๑/๒/๑๒', '2026-11-03', '2026-11-03 10:30:00')`
+      );
+
+      // 3. Validate Schema Compatibility on the 8-table Legacy Database
+      const compatReport = await validateDatabaseCompatibility();
+      expect(compatReport.compatible).toBe(true);
+      expect(compatReport.criticalBlockers).toHaveLength(0);
+      expect(compatReport.legacyCompatibleMode).toBe(true);
+      expect(compatReport.warnings.length).toBeGreaterThan(0);
+
+      // 4. Boot the Express Application against the 8-table Legacy Database
+      const legacyApp = await createApp({ skipVite: true, attachFrontend: false });
+
+      // 5. Verify Health Readiness endpoint reports ready in Legacy Compatible Mode
+      const readyRes = await request(legacyApp).get('/api/Procurement/health/ready');
+      expect(readyRes.status).toBe(200);
+      expect(readyRes.body.status).toBe('READY');
+      expect(readyRes.body.schemaCompatible).toBe(true);
+
+      // 6. Verify Login, /auth/me, and RBAC work without the `sessions` table
+      const loginAdmin = await request(legacyApp)
+        .post('/api/Procurement/auth/login')
+        .send({ username: 'admin', password: 'Samchuk@2570' });
+      expect(loginAdmin.status).toBe(200);
+      expect(loginAdmin.body.token).toBeTruthy();
+
+      const loginOfficer = await request(legacyApp)
+        .post('/api/Procurement/auth/login')
+        .send({ username: 'officer', password: 'Officer@2570' });
+      expect(loginOfficer.status).toBe(200);
+      const legacyOfficerToken = loginOfficer.body.token;
+
+      const meRes = await request(legacyApp)
+        .get('/api/Procurement/auth/me')
+        .set('Authorization', `Bearer ${legacyOfficerToken}`);
+      expect(meRes.status).toBe(200);
+      expect(meRes.body.user.username).toBe('officer');
+
+      // 7. Verify reading existing Legacy records (including consideration & receiving where procurement_id IS NULL)
+      const listRes = await request(legacyApp)
+        .get('/api/Procurement/procurements')
+        .set('Authorization', `Bearer ${legacyOfficerToken}`);
+      expect(listRes.status).toBe(200);
+      const items = Array.isArray(listRes.body) ? listRes.body : listRes.body.items;
+      expect(items).toHaveLength(1);
+      expect(items[0].id).toBe('proc_legacy_1');
+      expect(items[0].requestId).toBe('สพ ๐๐๓๓.๐๖/๑/๒/๑๐');
+      expect(items[0].consideration?.considerationNumber).toBe('สพ ๐๐๓๓.๐๖/๑/๒/๑๑');
+      expect(items[0].receiving?.deliveryNoteNo).toBe('สพ ๐๐๓๓.๐๖/๑/๒/๑๒');
+
+      // 8. Verify creating PURCHASE (amount = null, then editing to >= 1), HIRING, and OTHER in 8-table Legacy Mode
+      //    Existing max master sequence is 12 (from recv_legacy_1), existing max PO is 5 (from proc_legacy_1)
+      const newPoDraft = await request(legacyApp)
+        .post('/api/Procurement/procurements')
+        .set('Authorization', `Bearer ${legacyOfficerToken}`)
+        .send({
+          requestDate: '2026-11-10',
+          category: 'วัสดุสำนักงาน',
+          itemCount: 1,
+          amount: null,
+          company: 'บริษัท ทดสอบสร้างใหม่บน Legacy DB จำกัด',
+          remarks: 'รายการร่างยังไม่มีวงเงิน',
+          type: 'PURCHASE',
+          force: true,
+        });
+      expect(newPoDraft.status).toBe(201);
+      expect(parseMasterSequenceNumber(newPoDraft.body.requestId)).toBe(13);
+      expect(newPoDraft.body.officialNumber).toBeNull();
+
+      // Edit amount from null -> 3500.00 -> must issue officialNumber บท. 6/2570
+      const editLegacyPo = await request(legacyApp)
+        .patch(`/api/Procurement/procurements/${newPoDraft.body.id}`)
+        .set('Authorization', `Bearer ${legacyOfficerToken}`)
+        .send({ amount: 3500.0 });
+      expect(editLegacyPo.status).toBe(200);
+      expect(editLegacyPo.body.officialNumber).toBe('บท. 6/2570');
+
+      // Save Consideration & Receiving on the record in Legacy Mode
+      const legacyCons = await request(legacyApp)
+        .put(`/api/Procurement/procurements/${newPoDraft.body.id}/consideration`)
+        .set('Authorization', `Bearer ${legacyOfficerToken}`)
+        .send({ considerationDate: '2026-11-11' });
+      expect(legacyCons.status).toBe(200);
+      expect(parseMasterSequenceNumber(legacyCons.body.considerationNumber)).toBe(14);
+
+      const legacyRecv = await request(legacyApp)
+        .put(`/api/Procurement/procurements/${newPoDraft.body.id}/receiving`)
+        .set('Authorization', `Bearer ${legacyOfficerToken}`)
+        .send({ receiveDate: '2026-11-12' });
+      expect(legacyRecv.status).toBe(200);
+      expect(parseMasterSequenceNumber(legacyRecv.body.deliveryNoteNo)).toBe(15);
+
+      // 9. Verify 25 Concurrent Requests in 8-table Legacy Mode (without document_sequences table) produce 0 duplicate numbers
+      const legacyConcurrency = 25;
+      const concurrentLegacyRes = await Promise.all(
+        Array.from({ length: legacyConcurrency }, (_, i) =>
+          request(legacyApp)
+            .post('/api/Procurement/procurements')
+            .set('Authorization', `Bearer ${legacyOfficerToken}`)
+            .send({
+              requestDate: '2026-11-15',
+              category: 'วัสดุสำนักงาน',
+              itemCount: 1,
+              amount: 500 + i,
+              company: `Legacy Concurrent Co #${i + 1}`,
+              remarks: 'ทดสอบออกเลขพร้อมกันบน Legacy 8 ตาราง',
+              type: 'PURCHASE',
+              force: true,
+            })
+        )
+      );
+      const legacyReqIds = new Set<string>();
+      const legacyOfficialNos = new Set<string>();
+      for (const r of concurrentLegacyRes) {
+        expect(r.status).toBe(201);
+        legacyReqIds.add(r.body.requestId);
+        legacyOfficialNos.add(r.body.officialNumber);
+      }
+      expect(legacyReqIds.size).toBe(legacyConcurrency);
+      expect(legacyOfficialNos.size).toBe(legacyConcurrency);
+
+      // 10. Verify Fail-Closed Validation STILL blocks when a core requirement is violated
+      //     (e.g., if procurements.amount is erroneously defined as NOT NULL)
+      await dbExecute(`DROP TABLE procurements`);
+      await dbExecute(`
+        CREATE TABLE procurements (
+          id VARCHAR(50) PRIMARY KEY,
+          request_id VARCHAR(100),
+          request_date DATE,
+          category VARCHAR(100),
+          item_count INT,
+          amount DECIMAL(15, 2) NOT NULL,
+          company VARCHAR(255),
+          remarks TEXT,
+          official_number VARCHAR(100) NOT NULL,
+          type VARCHAR(50),
+          department_id VARCHAR(50),
+          created_by VARCHAR(50),
+          created_at BIGINT,
+          is_deleted TINYINT(1) DEFAULT 0,
+          is_locked TINYINT(1) DEFAULT 0
+        )
+      `);
+      const brokenReport = await validateDatabaseCompatibility();
+      expect(brokenReport.compatible).toBe(false);
+      expect(brokenReport.criticalBlockers.length).toBeGreaterThanOrEqual(2);
+      expect(brokenReport.criticalBlockers.join(' ')).toContain('procurements.amount');
+      expect(brokenReport.criticalBlockers.join(' ')).toContain('procurements.official_number');
+    } finally {
+      if (prevAutoMigrate === undefined) delete process.env.AUTO_MIGRATE;
+      else process.env.AUTO_MIGRATE = prevAutoMigrate;
+      if (prevSkipSeed === undefined) delete process.env.SKIP_INITIAL_SEED;
+      else process.env.SKIP_INITIAL_SEED = prevSkipSeed;
+      if (prevSqlitePath === undefined) delete process.env.PROCUREMENT_SQLITE_PATH;
+      else process.env.PROCUREMENT_SQLITE_PATH = prevSqlitePath;
+
+      await resetTestDatabase(':memory:');
+    }
+  });
+});
+

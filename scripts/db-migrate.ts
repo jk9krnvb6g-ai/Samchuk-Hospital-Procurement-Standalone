@@ -68,12 +68,17 @@ async function main() {
   if (isDryRun) {
     console.log('\n[DRY-RUN] No changes will be applied to the database.');
     console.log(`[DRY-RUN] Migration Version: ${plan.version}`);
-    console.log(`[DRY-RUN] Total Table Statements : ${plan.tableStatements.length}`);
-    console.log(`[DRY-RUN] Total Index Statements : ${plan.indexStatements.length}`);
+    console.log(`[DRY-RUN] Total Table Statements  : ${plan.tableStatements.length}`);
+    console.log(`[DRY-RUN] Total Column Statements : ${plan.columnAlterStatements.length}`);
+    console.log(`[DRY-RUN] Total Index Statements  : ${plan.indexStatements.length}`);
     console.log('----------------------------------------------------------------------');
     console.log('--- COMPLETE TABLE MIGRATION STATEMENTS ---');
     plan.tableStatements.forEach((stmt, idx) => {
       console.log(`\n-- [Table ${idx + 1}/${plan.tableStatements.length}]\n${stmt};`);
+    });
+    console.log('\n--- COMPLETE NON-DESTRUCTIVE COLUMN ADDITION STATEMENTS ---');
+    plan.columnAlterStatements.forEach((colStmt, idx) => {
+      console.log(`-- [Column ${idx + 1}/${plan.columnAlterStatements.length}] (${colStmt.table}.${colStmt.column})\n${colStmt.sql};`);
     });
     console.log('\n--- COMPLETE INDEX MIGRATION STATEMENTS ---');
     plan.indexStatements.forEach((idxStmt, idx) => {

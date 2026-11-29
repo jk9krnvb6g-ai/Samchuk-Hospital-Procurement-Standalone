@@ -53,12 +53,18 @@ export interface DbTransaction {
 export interface ColumnSchemaSpec {
   allowedTypes: string[];
   nullable: boolean;
+  /** หากเป็น true ฐานข้อมูลต้องอนุญาตให้เก็บค่า NULL ได้ (เช่น procurements.amount, official_number) หากเป็น NOT NULL จะถือเป็น Critical Blocker */
+  mustAllowNull?: boolean;
+  /** หากเป็น true คอลัมน์นี้เป็นคอลัมน์ส่วนขยายในเวอร์ชัน Standalone (ไม่มีในฐานข้อมูล Legacy 8 ตารางเดิม) หากไม่มีจะแจ้งเป็น Warning และปรับ SQL อัตโนมัติ */
+  optionalInLegacy?: boolean;
   minLength?: number;
   numericPrecision?: number;
   numericScale?: number;
 }
 
 export interface TableSchemaSpec {
+  /** หากเป็น true ตารางนี้เป็นตารางเสริมของระบบ Standalone ใหม่ (document_sequences, sessions, app_settings, backup_history) */
+  optionalInLegacy?: boolean;
   primaryKey: string[];
   uniqueIndexes: string[][];
   requiredIndexes: string[][];
@@ -70,6 +76,7 @@ export interface TableSchemaSpec {
  */
 export interface DatabaseCompatibilityReport {
   compatible: boolean;
+  legacyCompatibleMode?: boolean;
   engine: 'mysql' | 'sqlite';
   databaseName: string;
   checkedAt: string;
@@ -96,8 +103,18 @@ export interface DatabaseCompatibilityReport {
   };
 }
 
+const TEXT_TYPES = ['varchar', 'char', 'text', 'tinytext', 'mediumtext', 'longtext', 'enum'];
+const TIMESTAMP_TYPES = ['bigint', 'int', 'integer', 'datetime', 'timestamp', 'varchar', 'text'];
+const DATE_TYPES = ['date', 'datetime', 'timestamp', 'varchar', 'text'];
+const BOOL_TYPES = ['tinyint', 'smallint', 'int', 'integer', 'bit', 'boolean'];
+
 /**
- * ข้อมูลจำเพาะของโครงสร้างตารางฐานข้อมูลแบบเข้มงวด (P0-03 Strict Schema Specification)
+ * ข้อมูลจำเพาะของโครงสร้างตารางฐานข้อมูลแบบเข้มงวด (P0-03 Strict Schema Specification & Legacy 8-Table Compatibility)
+ * - 8 ตารางหลักเดิม (`work_groups`, `departments`, `procurement_categories`, `users`, `procurements`, `considerations`, `receivings`, `audit_logs`)
+ *   เป็นตารางบังคับ (Critical Blocker หากตารางหรือคอลัมน์หลักหายไป)
+ * - 21 คอลัมน์ส่วนขยายที่เพิ่มใน Standalone ถูกระบุ `optionalInLegacy: true`
+ * - 4 ตารางเสริมใหม่ (`document_sequences`, `sessions`, `app_settings`, `backup_history`) ถูกระบุ `optionalInLegacy: true`
+ *   เพื่อให้ระบบสามารถ Startup บนฐานข้อมูล Legacy 8 ตารางได้โดยไม่บังคับ Auto-Migrate และแจ้งเตือนใน Warnings
  */
 export const STRICT_SCHEMA_SPEC: Record<string, TableSchemaSpec> = {
   work_groups: {
@@ -105,12 +122,12 @@ export const STRICT_SCHEMA_SPEC: Record<string, TableSchemaSpec> = {
     uniqueIndexes: [],
     requiredIndexes: [],
     columns: {
-      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      name: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
-      prefix: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 10 },
-      is_active: { allowedTypes: ['tinyint', 'int', 'integer', 'smallint'], nullable: false },
-      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      name: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 100 },
+      prefix: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 10 },
+      is_active: { allowedTypes: BOOL_TYPES, nullable: false, optionalInLegacy: true },
+      created_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
+      updated_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
     },
   },
   departments: {
@@ -118,14 +135,14 @@ export const STRICT_SCHEMA_SPEC: Record<string, TableSchemaSpec> = {
     uniqueIndexes: [],
     requiredIndexes: [['work_group_id']],
     columns: {
-      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      name: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
-      prefix: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 10 },
-      request_prefix: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 20 },
-      work_group_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      is_active: { allowedTypes: ['tinyint', 'int', 'integer', 'smallint'], nullable: false },
-      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      name: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 100 },
+      prefix: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 10 },
+      request_prefix: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 20, optionalInLegacy: true },
+      work_group_id: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30 },
+      is_active: { allowedTypes: BOOL_TYPES, nullable: false, optionalInLegacy: true },
+      created_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
+      updated_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
     },
   },
   procurement_categories: {
@@ -133,12 +150,12 @@ export const STRICT_SCHEMA_SPEC: Record<string, TableSchemaSpec> = {
     uniqueIndexes: [],
     requiredIndexes: [['department_id']],
     columns: {
-      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      name: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
-      department_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      is_active: { allowedTypes: ['tinyint', 'int', 'integer', 'smallint'], nullable: false },
-      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      name: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 100 },
+      department_id: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30, optionalInLegacy: true },
+      is_active: { allowedTypes: BOOL_TYPES, nullable: false, optionalInLegacy: true },
+      created_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
+      updated_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
     },
   },
   users: {
@@ -146,21 +163,21 @@ export const STRICT_SCHEMA_SPEC: Record<string, TableSchemaSpec> = {
     uniqueIndexes: [['username']],
     requiredIndexes: [['department_id'], ['status', 'role']],
     columns: {
-      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      username: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
-      password: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 60 },
-      name: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
-      email: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 100 },
-      role: { allowedTypes: ['enum', 'varchar', 'text'], nullable: false },
-      department_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      status: { allowedTypes: ['enum', 'varchar', 'text'], nullable: false },
-      provider_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 50 },
-      position: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 50 },
-      license_no: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 50 },
-      approved_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      approved_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: true },
-      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      username: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 50 },
+      password: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 60 },
+      name: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 100 },
+      email: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 100, optionalInLegacy: true },
+      role: { allowedTypes: TEXT_TYPES, nullable: false },
+      department_id: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30 },
+      status: { allowedTypes: TEXT_TYPES, nullable: false },
+      provider_id: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 50, optionalInLegacy: true },
+      position: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 50, optionalInLegacy: true },
+      license_no: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 50, optionalInLegacy: true },
+      approved_by: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30, optionalInLegacy: true },
+      approved_at: { allowedTypes: TIMESTAMP_TYPES, nullable: true, optionalInLegacy: true },
+      created_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false },
+      updated_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
     },
   },
   procurements: {
@@ -173,34 +190,35 @@ export const STRICT_SCHEMA_SPEC: Record<string, TableSchemaSpec> = {
       ['department_id'],
     ],
     columns: {
-      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      request_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
-      request_date: { allowedTypes: ['varchar', 'text', 'date'], nullable: false, minLength: 10 },
-      fiscal_year: { allowedTypes: ['int', 'integer', 'smallint'], nullable: false },
-      category: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
-      item_count: { allowedTypes: ['int', 'integer'], nullable: false },
+      id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      request_id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 50 },
+      request_date: { allowedTypes: DATE_TYPES, nullable: false, minLength: 10 },
+      fiscal_year: { allowedTypes: ['int', 'integer', 'smallint', 'bigint'], nullable: false, optionalInLegacy: true },
+      category: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 100 },
+      item_count: { allowedTypes: ['int', 'integer', 'smallint', 'bigint'], nullable: false },
       amount: {
-        allowedTypes: ['decimal', 'numeric', 'real', 'double'],
+        allowedTypes: ['decimal', 'numeric', 'real', 'double', 'float'],
         nullable: true,
+        mustAllowNull: true,
         numericPrecision: 15,
         numericScale: 2,
       },
-      company: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 100 },
-      remarks: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: true },
-      official_number: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 50 },
-      type: { allowedTypes: ['enum', 'varchar', 'text'], nullable: false },
-      department_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      created_by: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      is_deleted: { allowedTypes: ['tinyint', 'int', 'integer', 'smallint'], nullable: false },
-      deleted_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: true },
-      deleted_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      delete_reason: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: true },
-      is_locked: { allowedTypes: ['tinyint', 'int', 'integer', 'smallint'], nullable: false },
-      locked_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: true },
-      locked_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      lock_reason: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: true },
+      company: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 100 },
+      remarks: { allowedTypes: TEXT_TYPES, nullable: true },
+      official_number: { allowedTypes: TEXT_TYPES, nullable: true, mustAllowNull: true, minLength: 50 },
+      type: { allowedTypes: TEXT_TYPES, nullable: false },
+      department_id: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30 },
+      created_by: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      created_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false },
+      updated_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
+      is_deleted: { allowedTypes: BOOL_TYPES, nullable: false, optionalInLegacy: true },
+      deleted_at: { allowedTypes: TIMESTAMP_TYPES, nullable: true, optionalInLegacy: true },
+      deleted_by: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30, optionalInLegacy: true },
+      delete_reason: { allowedTypes: TEXT_TYPES, nullable: true, optionalInLegacy: true },
+      is_locked: { allowedTypes: BOOL_TYPES, nullable: false, optionalInLegacy: true },
+      locked_at: { allowedTypes: TIMESTAMP_TYPES, nullable: true, optionalInLegacy: true },
+      locked_by: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30, optionalInLegacy: true },
+      lock_reason: { allowedTypes: TEXT_TYPES, nullable: true, optionalInLegacy: true },
     },
   },
   considerations: {
@@ -208,14 +226,14 @@ export const STRICT_SCHEMA_SPEC: Record<string, TableSchemaSpec> = {
     uniqueIndexes: [['procurement_id']],
     requiredIndexes: [['request_id'], ['consideration_date']],
     columns: {
-      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      procurement_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      request_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
-      consideration_number: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
-      consideration_date: { allowedTypes: ['varchar', 'text', 'date'], nullable: false, minLength: 10 },
-      created_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      procurement_id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30, optionalInLegacy: true },
+      request_id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 50 },
+      consideration_number: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 50 },
+      consideration_date: { allowedTypes: DATE_TYPES, nullable: false, minLength: 10 },
+      created_by: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30, optionalInLegacy: true },
+      created_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
+      updated_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
     },
   },
   receivings: {
@@ -223,14 +241,14 @@ export const STRICT_SCHEMA_SPEC: Record<string, TableSchemaSpec> = {
     uniqueIndexes: [['procurement_id']],
     requiredIndexes: [['request_id'], ['receive_date']],
     columns: {
-      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      procurement_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      request_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
-      delivery_note_no: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
-      receive_date: { allowedTypes: ['varchar', 'text', 'date'], nullable: false, minLength: 10 },
-      created_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      procurement_id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30, optionalInLegacy: true },
+      request_id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 50 },
+      delivery_note_no: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 50 },
+      receive_date: { allowedTypes: DATE_TYPES, nullable: false, minLength: 10 },
+      created_by: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30, optionalInLegacy: true },
+      created_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false },
+      updated_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false, optionalInLegacy: true },
     },
   },
   audit_logs: {
@@ -238,67 +256,71 @@ export const STRICT_SCHEMA_SPEC: Record<string, TableSchemaSpec> = {
     uniqueIndexes: [],
     requiredIndexes: [['timestamp'], ['record_id'], ['action']],
     columns: {
-      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      timestamp: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      user_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      user_name: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
-      action: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 20 },
-      record_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      request_id: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 50 },
-      details: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: false },
-      changes: { allowedTypes: ['json', 'text', 'mediumtext', 'longtext', 'varchar'], nullable: true },
+      id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      timestamp: { allowedTypes: TIMESTAMP_TYPES, nullable: false },
+      user_id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      user_name: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 100 },
+      action: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 20 },
+      record_id: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30 },
+      request_id: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 50 },
+      details: { allowedTypes: TEXT_TYPES, nullable: false },
+      changes: { allowedTypes: ['json', ...TEXT_TYPES], nullable: true },
     },
   },
   document_sequences: {
+    optionalInLegacy: true,
     primaryKey: ['scope_type', 'fiscal_year', 'scope_key'],
     uniqueIndexes: [],
     requiredIndexes: [],
     columns: {
-      scope_type: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      fiscal_year: { allowedTypes: ['int', 'integer', 'smallint'], nullable: false },
-      scope_key: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
+      scope_type: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      fiscal_year: { allowedTypes: ['int', 'integer', 'smallint', 'bigint'], nullable: false },
+      scope_key: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 50 },
       current_seq: { allowedTypes: ['int', 'integer', 'bigint'], nullable: false },
-      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
+      updated_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false },
     },
   },
   sessions: {
+    optionalInLegacy: true,
     primaryKey: ['token_hash'],
     uniqueIndexes: [],
     requiredIndexes: [['user_id'], ['expires_at']],
     columns: {
-      token_hash: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 64 },
-      user_id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      expires_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      revoked_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: true },
-      ip_address: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
-      user_agent: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 100 },
+      token_hash: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 64 },
+      user_id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      expires_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false },
+      created_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false },
+      revoked_at: { allowedTypes: TIMESTAMP_TYPES, nullable: true },
+      ip_address: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30 },
+      user_agent: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 100 },
     },
   },
   app_settings: {
+    optionalInLegacy: true,
     primaryKey: ['setting_key'],
     uniqueIndexes: [],
     requiredIndexes: [],
     columns: {
-      setting_key: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 50 },
-      setting_value: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: false },
-      updated_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      updated_by: { allowedTypes: ['varchar', 'text'], nullable: true, minLength: 30 },
+      setting_key: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 50 },
+      setting_value: { allowedTypes: TEXT_TYPES, nullable: false },
+      updated_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false },
+      updated_by: { allowedTypes: TEXT_TYPES, nullable: true, minLength: 30 },
     },
   },
   backup_history: {
+    optionalInLegacy: true,
     primaryKey: ['id'],
     uniqueIndexes: [],
     requiredIndexes: [],
     columns: {
-      id: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      filename: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 100 },
-      created_at: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      created_by: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 30 },
-      checksum_sha256: { allowedTypes: ['varchar', 'text'], nullable: false, minLength: 64 },
+      id: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      filename: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 100 },
+      created_at: { allowedTypes: TIMESTAMP_TYPES, nullable: false },
+      created_by: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 30 },
+      checksum_sha256: { allowedTypes: TEXT_TYPES, nullable: false, minLength: 64 },
       size_bytes: { allowedTypes: ['bigint', 'int', 'integer'], nullable: false },
-      record_counts: { allowedTypes: ['json', 'text', 'mediumtext', 'longtext', 'varchar'], nullable: false },
-      notes: { allowedTypes: ['text', 'mediumtext', 'longtext', 'varchar'], nullable: true },
+      record_counts: { allowedTypes: ['json', ...TEXT_TYPES], nullable: false },
+      notes: { allowedTypes: TEXT_TYPES, nullable: true },
     },
   },
 };
@@ -354,9 +376,15 @@ class AsyncSemaphore {
 }
 
 const txMutex = new AsyncMutex();
+const legacySeqMutex = new AsyncMutex();
 const mysqlTxSemaphore = new AsyncSemaphore(15);
 const initializedSequenceScopes = new Set<string>();
 const sequenceInitInFlight = new Map<string, Promise<void>>();
+const legacyInMemorySequences = new Map<string, number>();
+
+/** แผนที่โครงสร้างตารางและคอลัมน์ที่มีอยู่จริงในฐานข้อมูล (อัปเดตอัตโนมัติระหว่าง validateDatabaseCompatibility) */
+const liveTableColumns = new Map<string, Set<string>>();
+const liveColumnTypes = new Map<string, Map<string, string>>();
 
 let sqliteDb: BetterSqlite3.Database | null = null;
 let mysqlPool: mysql.Pool | null = null;
@@ -370,6 +398,106 @@ export function getActiveDbEngine(): 'mysql' | 'sqlite' {
 
 export function getLastCompatibilityReport(): DatabaseCompatibilityReport | null {
   return lastCompatibilityReport;
+}
+
+/**
+ * ตรวจสอบว่ามีตารางที่ระบุอยู่ในฐานข้อมูลที่เชื่อมต่ออยู่จริงหรือไม่
+ */
+export function hasTable(tableName: string): boolean {
+  const tLower = tableName.toLowerCase();
+  if (liveTableColumns.size === 0) {
+    return tLower in STRICT_SCHEMA_SPEC;
+  }
+  return liveTableColumns.has(tLower);
+}
+
+/**
+ * ตรวจสอบว่าตารางมีคอลัมน์ที่ระบุอยู่ในฐานข้อมูลที่เชื่อมต่ออยู่จริงหรือไม่
+ */
+export function hasColumn(tableName: string, columnName: string): boolean {
+  const tLower = tableName.toLowerCase();
+  const cLower = columnName.toLowerCase();
+  if (liveTableColumns.size === 0) {
+    return Boolean(STRICT_SCHEMA_SPEC[tLower]?.columns[cLower]);
+  }
+  return liveTableColumns.get(tLower)?.has(cLower) ?? false;
+}
+
+/**
+ * คืนชนิดข้อมูลของคอลัมน์ในฐานข้อมูลจริง (เช่น 'bigint', 'datetime', 'timestamp', 'date')
+ */
+export function getColumnDataType(tableName: string, columnName: string): string | null {
+  const tLower = tableName.toLowerCase();
+  const cLower = columnName.toLowerCase();
+  return liveColumnTypes.get(tLower)?.get(cLower) ?? null;
+}
+
+/**
+ * แปลงค่า Timestamp (Epoch Milliseconds) ให้ตรงกับชนิดคอลัมน์ในฐานข้อมูลจริง
+ * - หากคอลัมน์เป็น DATETIME หรือ TIMESTAMP บน MariaDB จะแปลงเป็น 'YYYY-MM-DD HH:MM:SS'
+ * - หากคอลัมน์เป็น BIGINT / INT จะคืนค่าตัวเลข Epoch Milliseconds ตามปกติ
+ */
+export function formatDbTimestamp(
+  tableName: string,
+  columnName: string,
+  epochMs: number = Date.now()
+): number | string {
+  const dtype = getColumnDataType(tableName, columnName);
+  if (dtype === 'datetime' || dtype === 'timestamp') {
+    const d = new Date(epochMs);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+      d.getHours()
+    )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+  return epochMs;
+}
+
+/**
+ * แปลงค่า Timestamp จากฐานข้อมูล (ไม่ว่าจะเป็น BIGINT Epoch ms, Unix seconds, Date Object หรือ DATETIME String)
+ * ให้เป็นตัวเลข Epoch Milliseconds เสมอ
+ */
+export function parseDbTimestamp(val: unknown): number {
+  if (val === null || val === undefined || val === '') return 0;
+  if (typeof val === 'number') {
+    return val > 0 && val < 10_000_000_000 ? val * 1000 : val;
+  }
+  if (val instanceof Date) {
+    const t = val.getTime();
+    return Number.isNaN(t) ? 0 : t;
+  }
+  const str = String(val).trim();
+  if (!str) return 0;
+  if (/^\d+$/.test(str)) {
+    const num = Number(str);
+    return num > 0 && num < 10_000_000_000 ? num * 1000 : num;
+  }
+  const parsed = new Date(str).getTime();
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+/**
+ * แปลงค่าวันที่จากฐานข้อมูล (MariaDB DATE / Date Object / ISO String / 'YYYY-MM-DD')
+ * ให้เป็นรูปแบบมาตรฐาน 'YYYY-MM-DD' เสมอ
+ */
+export function normalizeDbDate(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  if (val instanceof Date) {
+    if (Number.isNaN(val.getTime())) return '';
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${val.getFullYear()}-${pad(val.getMonth() + 1)}-${pad(val.getDate())}`;
+  }
+  const str = String(val).trim();
+  if (!str) return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+    return str.slice(0, 10);
+  }
+  const d = new Date(str);
+  if (!Number.isNaN(d.getTime())) {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+  return str;
 }
 
 function normalizeSqlForSqlite(sql: string): string {
@@ -453,7 +581,21 @@ function hasMatchingIndex(
 /**
  * ตรวจสอบโครงสร้างตาราง คอลัมน์ ชนิดข้อมูล ความยาว ความแม่นยำทศนิยม NULL Constraint,
  * Primary Key, Composite PK ของตารางลำดับเลข, Unique Index, Secondary Index,
- * Storage Engine (InnoDB), Charset และ Collation แบบ Read-Only 100% (P0-03)
+ * Storage Engine (InnoDB), Charset และ Collation แบบ Read-Only 100% (P0-03 & Legacy 8-Table Compatibility)
+ *
+ * หลักการแยก Data Integrity Blocker ออกจาก Performance / Legacy Warning ตาม SAM-DEV V1.1:
+ *   - Critical Blocker (บล็อกการ Startup):
+ *     1. ตารางหลัก 8 ตาราง (`work_groups`, `departments`, `procurement_categories`, `users`, `procurements`, `considerations`, `receivings`, `audit_logs`) หายไป
+ *     2. คอลัมน์หลักใน 8 ตารางเดิมหายไป
+ *     3. ชนิดข้อมูลของคอลัมน์หลักไม่เข้ากัน (Incompatible Data Type)
+ *     4. คอลัมน์ที่ต้องอนุญาตค่า NULL (`mustAllowNull: true` เช่น `procurements.amount`, `procurements.official_number`) ถูกตั้งเป็น NOT NULL
+ *     5. Storage Engine ของตารางที่มีอยู่ไม่ใช่ InnoDB (ไม่รองรับ Transaction)
+ *     6. Primary Key ของตารางที่มีอยู่ไม่ตรงกับที่กำหนด (รวมถึง Composite PK ของ `document_sequences` หากมีตารางนี้)
+ *   - Warning (แจ้งเตือนในรายงานแต่ไม่บล็อกการ Startup):
+ *     1. ตารางเสริม 4 ตาราง (`document_sequences`, `sessions`, `app_settings`, `backup_history`) ยังไม่ถูกสร้างในฐานข้อมูลเดิม
+ *     2. คอลัมน์ส่วนขยาย 21 คอลัมน์ (`optionalInLegacy: true`) ยังไม่ถูกเพิ่มในตารางเดิม
+ *     3. คอลัมน์ในฐานข้อมูลเดิมอนุญาตให้เป็น NULL (`IS_NULLABLE = 'YES'`) ในขณะที่สเปกใหม่แนะนำให้เป็น `NOT NULL`
+ *     4. Secondary Indexes หรือ Unique Indexes สำหรับเพิ่มประสิทธิภาพยังไม่ได้สร้าง
  */
 export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibilityReport> {
   const criticalBlockers: string[] = [];
@@ -470,6 +612,10 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
   const collationIssues: string[] = [];
   let transactionCompatible = true;
   let sequenceCompositePkValid = true;
+  let legacyCompatibleMode = false;
+
+  liveTableColumns.clear();
+  liveColumnTypes.clear();
 
   const dbName =
     activeEngine === 'mysql'
@@ -507,10 +653,21 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
     for (const row of colRows) {
       const tName = String(row.TABLE_NAME).toLowerCase();
       const cName = String(row.COLUMN_NAME).toLowerCase();
+      const dType = String(row.DATA_TYPE || '').toLowerCase();
       if (!colsByTable.has(tName)) {
         colsByTable.set(tName, new Map());
       }
       colsByTable.get(tName)!.set(cName, row);
+
+      if (!liveTableColumns.has(tName)) {
+        liveTableColumns.set(tName, new Set());
+      }
+      liveTableColumns.get(tName)!.add(cName);
+
+      if (!liveColumnTypes.has(tName)) {
+        liveColumnTypes.set(tName, new Map());
+      }
+      liveColumnTypes.get(tName)!.set(cName, dType);
     }
 
     const [statRows] = await mysqlPool.query<mysql.RowDataPacket[]>(
@@ -544,9 +701,13 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
       const tableMeta = existingTables.get(tLower);
       if (!tableMeta) {
         missingTables.push(reqTable);
-        criticalBlockers.push(`Missing required table: ${reqTable}`);
-        if (reqTable === 'document_sequences') {
-          sequenceCompositePkValid = false;
+        if (spec.optionalInLegacy) {
+          legacyCompatibleMode = true;
+          warnings.push(
+            `[LEGACY_MODE] Supplemental table "${reqTable}" is not present; using legacy-compatible fallback.`
+          );
+        } else {
+          criticalBlockers.push(`Missing required core table: ${reqTable}`);
         }
         continue;
       }
@@ -566,8 +727,12 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
         const msg = `Table "${reqTable}" uses non-utf8mb4 collation "${tableMeta.collation}".`;
         charsetIssues.push(msg);
         collationIssues.push(msg);
-        criticalBlockers.push(msg);
-      } else if (collationLower !== 'utf8mb4_unicode_ci' && collationLower !== 'utf8mb4_0900_ai_ci') {
+        warnings.push(msg);
+      } else if (
+        collationLower !== 'utf8mb4_unicode_ci' &&
+        collationLower !== 'utf8mb4_0900_ai_ci' &&
+        collationLower !== 'utf8mb4_general_ci'
+      ) {
         const warnMsg = `Table "${reqTable}" uses collation "${tableMeta.collation}" (recommended: utf8mb4_unicode_ci).`;
         collationIssues.push(warnMsg);
         warnings.push(warnMsg);
@@ -580,7 +745,14 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
         const colRow = actualCols.get(cLower);
         if (!colRow) {
           missingColumns.push({ table: reqTable, column: reqCol });
-          criticalBlockers.push(`Missing required column: ${reqTable}.${reqCol}`);
+          if (colSpec.optionalInLegacy) {
+            legacyCompatibleMode = true;
+            warnings.push(
+              `[LEGACY_SCHEMA] Optional extended column ${reqTable}.${reqCol} is not present in legacy table.`
+            );
+          } else {
+            criticalBlockers.push(`Missing required column: ${reqTable}.${reqCol}`);
+          }
           continue;
         }
 
@@ -597,9 +769,14 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
           colRow.CHARACTER_MAXIMUM_LENGTH !== null &&
           Number(colRow.CHARACTER_MAXIMUM_LENGTH) < colSpec.minLength
         ) {
-          const msg = `Column ${reqTable}.${reqCol} VARCHAR length (${colRow.CHARACTER_MAXIMUM_LENGTH}) is smaller than minimum required (${colSpec.minLength}).`;
-          typeMismatches.push(msg);
-          criticalBlockers.push(msg);
+          const len = Number(colRow.CHARACTER_MAXIMUM_LENGTH);
+          const msg = `Column ${reqTable}.${reqCol} VARCHAR length (${len}) is smaller than recommended (${colSpec.minLength}).`;
+          if (len < 10) {
+            typeMismatches.push(msg);
+            criticalBlockers.push(msg);
+          } else {
+            warnings.push(msg);
+          }
         }
 
         if (
@@ -608,18 +785,29 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
         ) {
           const prec = Number(colRow.NUMERIC_PRECISION ?? 0);
           const scale = Number(colRow.NUMERIC_SCALE ?? 0);
-          if (prec < colSpec.numericPrecision || (colSpec.numericScale !== undefined && scale !== colSpec.numericScale)) {
-            const msg = `Column ${reqTable}.${reqCol} DECIMAL precision/scale (${prec},${scale}) does not match required (${colSpec.numericPrecision},${colSpec.numericScale ?? 0}).`;
-            typeMismatches.push(msg);
-            criticalBlockers.push(msg);
+          if (
+            prec < colSpec.numericPrecision ||
+            (colSpec.numericScale !== undefined && scale !== colSpec.numericScale)
+          ) {
+            const msg = `Column ${reqTable}.${reqCol} DECIMAL precision/scale (${prec},${scale}) differs from recommended (${colSpec.numericPrecision},${colSpec.numericScale ?? 0}).`;
+            if (prec < 10 || (colSpec.numericScale !== undefined && scale < colSpec.numericScale)) {
+              typeMismatches.push(msg);
+              criticalBlockers.push(msg);
+            } else {
+              warnings.push(msg);
+            }
           }
         }
 
         const actualNullable = String(colRow.IS_NULLABLE || '').toUpperCase() === 'YES';
-        if (colSpec.nullable !== actualNullable) {
-          const msg = `Column ${reqTable}.${reqCol} NULL constraint mismatch: is_nullable=${actualNullable}, expected=${colSpec.nullable}.`;
+        if (colSpec.mustAllowNull && !actualNullable) {
+          const msg = `Column ${reqTable}.${reqCol} MUST allow NULL values (is_nullable=false, required=true).`;
           nullabilityMismatches.push(msg);
           criticalBlockers.push(msg);
+        } else if (colSpec.nullable !== actualNullable) {
+          const msg = `Column ${reqTable}.${reqCol} NULL constraint notice: is_nullable=${actualNullable}, recommended=${colSpec.nullable}.`;
+          nullabilityMismatches.push(msg);
+          warnings.push(msg);
         }
       }
 
@@ -642,22 +830,24 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
         }
       }
 
-      // 5. Unique Indexes
+      // 5. Unique Indexes (Performance / Constraint Warning if missing in legacy database)
       const allTableIndexes = Array.from(tIndexesMap.values());
       for (const reqUnique of spec.uniqueIndexes) {
         if (!hasMatchingIndex(allTableIndexes, reqUnique, true)) {
-          const msg = `Table "${reqTable}" is missing required UNIQUE index on (${reqUnique.join(', ')}).`;
+          const msg = `Table "${reqTable}" is missing recommended UNIQUE index on (${reqUnique.join(', ')}).`;
           uniqueIndexIssues.push(msg);
-          criticalBlockers.push(msg);
+          warnings.push(msg);
         }
       }
 
-      // 6. Required Secondary Indexes
+      // 6. Required Secondary Indexes (Performance Warning if missing in legacy database)
       for (const reqIdx of spec.requiredIndexes) {
+        const allColsExist = reqIdx.every((c) => actualCols.has(c.toLowerCase()));
+        if (!allColsExist) continue;
         if (!hasMatchingIndex(allTableIndexes, reqIdx, false)) {
-          const msg = `Table "${reqTable}" is missing required index on (${reqIdx.join(', ')}).`;
+          const msg = `Table "${reqTable}" is missing recommended performance index on (${reqIdx.join(', ')}).`;
           missingIndexes.push(msg);
-          criticalBlockers.push(msg);
+          warnings.push(msg);
         }
       }
     }
@@ -671,9 +861,13 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
       const tLower = reqTable.toLowerCase();
       if (!existingTables.has(tLower)) {
         missingTables.push(reqTable);
-        criticalBlockers.push(`Missing required table: ${reqTable}`);
-        if (reqTable === 'document_sequences') {
-          sequenceCompositePkValid = false;
+        if (spec.optionalInLegacy) {
+          legacyCompatibleMode = true;
+          warnings.push(
+            `[LEGACY_MODE] Supplemental table "${reqTable}" is not present; using legacy-compatible fallback.`
+          );
+        } else {
+          criticalBlockers.push(`Missing required core table: ${reqTable}`);
         }
         continue;
       }
@@ -691,24 +885,41 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
         string,
         { name: string; type: string; notnull: number; pk: number }
       >();
+      liveTableColumns.set(tLower, new Set());
+      liveColumnTypes.set(tLower, new Map());
+
       for (const c of colInfo) {
-        actualCols.set(c.name.toLowerCase(), c);
+        const cLower = c.name.toLowerCase();
+        const baseType = String(c.type || '').toLowerCase().split('(')[0].trim();
+        actualCols.set(cLower, c);
+        liveTableColumns.get(tLower)!.add(cLower);
+        liveColumnTypes.get(tLower)!.set(cLower, baseType);
       }
 
       for (const [reqCol, colSpec] of Object.entries(spec.columns)) {
         const cInfo = actualCols.get(reqCol.toLowerCase());
         if (!cInfo) {
           missingColumns.push({ table: reqTable, column: reqCol });
-          criticalBlockers.push(`Missing required column: ${reqTable}.${reqCol}`);
+          if (colSpec.optionalInLegacy) {
+            legacyCompatibleMode = true;
+            warnings.push(
+              `[LEGACY_SCHEMA] Optional extended column ${reqTable}.${reqCol} is not present in legacy table.`
+            );
+          } else {
+            criticalBlockers.push(`Missing required column: ${reqTable}.${reqCol}`);
+          }
           continue;
         }
-        // In SQLite, single-column PRIMARY KEY without explicit NOT NULL can report notnull=0 unless declared NOT NULL
         const isPkCol = cInfo.pk > 0;
         const actualNullable = isPkCol ? false : cInfo.notnull === 0;
-        if (colSpec.nullable !== actualNullable) {
-          const msg = `Column ${reqTable}.${reqCol} NULL constraint mismatch: is_nullable=${actualNullable}, expected=${colSpec.nullable}.`;
+        if (colSpec.mustAllowNull && !actualNullable) {
+          const msg = `Column ${reqTable}.${reqCol} MUST allow NULL values (is_nullable=false, required=true).`;
           nullabilityMismatches.push(msg);
           criticalBlockers.push(msg);
+        } else if (colSpec.nullable !== actualNullable) {
+          const msg = `Column ${reqTable}.${reqCol} NULL constraint notice: is_nullable=${actualNullable}, recommended=${colSpec.nullable}.`;
+          nullabilityMismatches.push(msg);
+          warnings.push(msg);
         }
       }
 
@@ -749,17 +960,19 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
 
       for (const reqUnique of spec.uniqueIndexes) {
         if (!hasMatchingIndex(allTableIndexes, reqUnique, true)) {
-          const msg = `Table "${reqTable}" is missing required UNIQUE index on (${reqUnique.join(', ')}).`;
+          const msg = `Table "${reqTable}" is missing recommended UNIQUE index on (${reqUnique.join(', ')}).`;
           uniqueIndexIssues.push(msg);
-          criticalBlockers.push(msg);
+          warnings.push(msg);
         }
       }
 
       for (const reqIdx of spec.requiredIndexes) {
+        const allColsExist = reqIdx.every((c) => actualCols.has(c.toLowerCase()));
+        if (!allColsExist) continue;
         if (!hasMatchingIndex(allTableIndexes, reqIdx, false)) {
-          const msg = `Table "${reqTable}" is missing required index on (${reqIdx.join(', ')}).`;
+          const msg = `Table "${reqTable}" is missing recommended performance index on (${reqIdx.join(', ')}).`;
           missingIndexes.push(msg);
-          criticalBlockers.push(msg);
+          warnings.push(msg);
         }
       }
     }
@@ -774,15 +987,21 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
 
   if (compatible) {
     try {
-      const [uRows, pRows, sRows] = await Promise.all([
+      const [uRows, pRows] = await Promise.all([
         rawQuery<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM users`),
         rawQuery<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM procurements`),
-        rawQuery<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM document_sequences`),
       ]);
+      let sequencesCount = 0;
+      if (hasTable('document_sequences')) {
+        const sRows = await rawQuery<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt FROM document_sequences`
+        );
+        sequencesCount = Number(sRows[0]?.cnt ?? 0);
+      }
       summaryCounts = {
         usersCount: Number(uRows[0]?.cnt ?? 0),
         procurementsCount: Number(pRows[0]?.cnt ?? 0),
-        sequencesCount: Number(sRows[0]?.cnt ?? 0),
+        sequencesCount,
       };
     } catch {
       // ignore count error during audit
@@ -791,6 +1010,7 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
 
   const report: DatabaseCompatibilityReport = {
     compatible,
+    legacyCompatibleMode,
     engine: activeEngine,
     databaseName: dbName,
     checkedAt: new Date().toISOString(),
@@ -856,6 +1076,9 @@ export async function connectDatabaseOnly(customSqlitePath?: string): Promise<'m
         connectTimeout: Number(process.env.PROCUREMENT_DB_CONNECT_TIMEOUT_MS || 15000),
         charset: 'utf8mb4',
         decimalNumbers: false,
+        dateStrings: true,
+        supportBigNumbers: true,
+        bigNumberStrings: false,
       });
       const conn = await pool.getConnection();
       conn.release();
@@ -953,6 +1176,15 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
     );
   }
 
+  if (compat.warnings.length > 0) {
+    logger.warn('Database schema validated with legacy compatibility warnings', {
+      engine: activeEngine,
+      database: compat.databaseName,
+      legacyCompatibleMode: compat.legacyCompatibleMode,
+      warningsCount: compat.warnings.length,
+    });
+  }
+
   if (seedAllowed) {
     await seedInitialTestEnvironmentIfEmpty();
   }
@@ -961,10 +1193,12 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
   }
 
   if (activeEngine === 'mysql') {
-    logger.info('Connected to MySQL database and verified strict schema compatibility', {
+    logger.info('Connected to MySQL database and verified schema compatibility', {
       engine: 'mysql',
       host: process.env.PROCUREMENT_DB_HOST,
       database: process.env.PROCUREMENT_DB_NAME,
+      legacyCompatibleMode: compat.legacyCompatibleMode,
+      warningsCount: compat.warnings.length,
     });
   }
 }
@@ -975,6 +1209,9 @@ export async function initDatabase(customSqlitePath?: string): Promise<void> {
 export async function closeDatabase(): Promise<void> {
   initializedSequenceScopes.clear();
   sequenceInitInFlight.clear();
+  legacyInMemorySequences.clear();
+  liveTableColumns.clear();
+  liveColumnTypes.clear();
   if (mysqlPool) {
     try {
       await mysqlPool.end();
@@ -1003,6 +1240,7 @@ export async function resetTestDatabase(sqlitePath = ':memory:'): Promise<void> 
   }
   initializedSequenceScopes.clear();
   sequenceInitInFlight.clear();
+  legacyInMemorySequences.clear();
 
   const requestedEngine = (process.env.PROCUREMENT_DB_ENGINE || '').toLowerCase();
   if (requestedEngine === 'mysql' && process.env.PROCUREMENT_DB_HOST) {
@@ -1092,7 +1330,7 @@ export function isTransientLockError(err: any): boolean {
 /**
  * รันชุดคำสั่ง SQL ภายใต้ Transaction เดียวกันแบบ Atomic
  * - บน MySQL: ใช้ Database-Level Row Locking (`SELECT ... FOR UPDATE` + `INSERT IGNORE`)
- *   พร้อมระบบ Automatic Retry เมื่อเกิด Deadlock (สูงสุด 5 ครั้ง)
+ *   พร้อมระบบ Automatic Retry เมื่อเกิด Deadlock (สูงสุด 15 ครั้ง)
  * - บน SQLite: ใช้ `BEGIN IMMEDIATE TRANSACTION` ร่วมกับ `txMutex`
  */
 export async function withTransaction<T>(
@@ -1240,6 +1478,7 @@ export async function withTransaction<T>(
 export function getMigrationPlan(engine: 'mysql' | 'sqlite' = activeEngine): {
   version: string;
   tableStatements: string[];
+  columnAlterStatements: Array<{ table: string; column: string; sql: string }>;
   indexStatements: Array<{ table: string; indexName: string; sql: string }>;
 } {
   const tableSuffix =
@@ -1387,6 +1626,31 @@ export function getMigrationPlan(engine: 'mysql' | 'sqlite' = activeEngine): {
     )${tableSuffix}`,
   ];
 
+  // รายการคอลัมน์ส่วนขยาย 21 คอลัมน์ สำหรับการอัปเกรดตาราง Legacy เดิมแบบไม่ทำลายข้อมูล (เมื่อระบุ --approve-migrations)
+  const columnAlterStatements: Array<{ table: string; column: string; sql: string }> = [
+    { table: 'work_groups', column: 'created_at', sql: 'ALTER TABLE work_groups ADD COLUMN created_at BIGINT NULL' },
+    { table: 'work_groups', column: 'updated_at', sql: 'ALTER TABLE work_groups ADD COLUMN updated_at BIGINT NULL' },
+    { table: 'departments', column: 'created_at', sql: 'ALTER TABLE departments ADD COLUMN created_at BIGINT NULL' },
+    { table: 'departments', column: 'updated_at', sql: 'ALTER TABLE departments ADD COLUMN updated_at BIGINT NULL' },
+    { table: 'procurement_categories', column: 'created_at', sql: 'ALTER TABLE procurement_categories ADD COLUMN created_at BIGINT NULL' },
+    { table: 'procurement_categories', column: 'updated_at', sql: 'ALTER TABLE procurement_categories ADD COLUMN updated_at BIGINT NULL' },
+    { table: 'users', column: 'provider_id', sql: 'ALTER TABLE users ADD COLUMN provider_id VARCHAR(100) NULL' },
+    { table: 'users', column: 'position', sql: 'ALTER TABLE users ADD COLUMN position VARCHAR(150) NULL' },
+    { table: 'users', column: 'license_no', sql: 'ALTER TABLE users ADD COLUMN license_no VARCHAR(100) NULL' },
+    { table: 'users', column: 'approved_by', sql: 'ALTER TABLE users ADD COLUMN approved_by VARCHAR(50) NULL' },
+    { table: 'users', column: 'approved_at', sql: 'ALTER TABLE users ADD COLUMN approved_at BIGINT NULL' },
+    { table: 'users', column: 'updated_at', sql: 'ALTER TABLE users ADD COLUMN updated_at BIGINT NULL' },
+    { table: 'procurements', column: 'fiscal_year', sql: 'ALTER TABLE procurements ADD COLUMN fiscal_year INT NULL' },
+    { table: 'procurements', column: 'updated_at', sql: 'ALTER TABLE procurements ADD COLUMN updated_at BIGINT NULL' },
+    { table: 'procurements', column: 'delete_reason', sql: 'ALTER TABLE procurements ADD COLUMN delete_reason TEXT NULL' },
+    { table: 'procurements', column: 'lock_reason', sql: 'ALTER TABLE procurements ADD COLUMN lock_reason TEXT NULL' },
+    { table: 'considerations', column: 'created_by', sql: 'ALTER TABLE considerations ADD COLUMN created_by VARCHAR(50) NULL' },
+    { table: 'considerations', column: 'created_at', sql: 'ALTER TABLE considerations ADD COLUMN created_at BIGINT NULL' },
+    { table: 'considerations', column: 'updated_at', sql: 'ALTER TABLE considerations ADD COLUMN updated_at BIGINT NULL' },
+    { table: 'receivings', column: 'created_by', sql: 'ALTER TABLE receivings ADD COLUMN created_by VARCHAR(50) NULL' },
+    { table: 'receivings', column: 'updated_at', sql: 'ALTER TABLE receivings ADD COLUMN updated_at BIGINT NULL' },
+  ];
+
   const indexStatements: Array<{ table: string; indexName: string; sql: string }> = [
     {
       table: 'departments',
@@ -1478,12 +1742,13 @@ export function getMigrationPlan(engine: 'mysql' | 'sqlite' = activeEngine): {
   return {
     version: '001_schema_init',
     tableStatements,
+    columnAlterStatements,
     indexStatements,
   };
 }
 
 /**
- * สร้างโครงสร้างตารางฐานข้อมูลทั้ง 12 ตารางและ Indexes อย่างปลอดภัย (Safe Non-Destructive Schema Migration)
+ * สร้างโครงสร้างตารางฐานข้อมูลทั้ง 12 ตาราง คอลัมน์ส่วนขยาย และ Indexes อย่างปลอดภัย (Safe Non-Destructive Schema Migration)
  * หมายเหตุ: ในโหมด Production ฟังก์ชันนี้จะไม่ถูกรันอัตโนมัติตอน Startup แต่ต้องระบุ `approved: true` เท่านั้น
  */
 export async function runSafeMigrations(options?: { approved?: boolean }): Promise<void> {
@@ -1503,7 +1768,25 @@ export async function runSafeMigrations(options?: { approved?: boolean }): Promi
     }
   }
 
+  // เพิ่มคอลัมน์ส่วนขยายที่ยังขาดอยู่ในตารางเดิมแบบ Non-Destructive (เฉพาะเมื่อสั่งรัน Migration ที่อนุมัติแล้ว)
   if (activeEngine === 'mysql' && mysqlPool) {
+    const [existingColRows] = await mysqlPool.query<mysql.RowDataPacket[]>(
+      `SELECT TABLE_NAME, COLUMN_NAME
+       FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE()`
+    );
+    const existingColSet = new Set(
+      existingColRows.map(
+        (r) => `${String(r.TABLE_NAME).toLowerCase()}.${String(r.COLUMN_NAME).toLowerCase()}`
+      )
+    );
+    for (const colAlt of plan.columnAlterStatements) {
+      const key = `${colAlt.table.toLowerCase()}.${colAlt.column.toLowerCase()}`;
+      if (!existingColSet.has(key)) {
+        await mysqlPool.execute(colAlt.sql);
+      }
+    }
+
     const [existingIdxRows] = await mysqlPool.query<mysql.RowDataPacket[]>(
       `SELECT DISTINCT TABLE_NAME, INDEX_NAME
        FROM INFORMATION_SCHEMA.STATISTICS
@@ -1522,6 +1805,15 @@ export async function runSafeMigrations(options?: { approved?: boolean }): Promi
       }
     }
   } else if (sqliteDb) {
+    for (const colAlt of plan.columnAlterStatements) {
+      const info = sqliteDb
+        .prepare(`PRAGMA table_info(${colAlt.table})`)
+        .all() as Array<{ name: string }>;
+      const hasCol = info.some((c) => c.name.toLowerCase() === colAlt.column.toLowerCase());
+      if (!hasCol) {
+        sqliteDb.exec(colAlt.sql);
+      }
+    }
     for (const idx of plan.indexStatements) {
       const sqliteIdxSql = idx.sql.replace(
         /^CREATE INDEX /i,
@@ -1559,7 +1851,7 @@ async function ensureSequenceRowCommitted(
   scopeKey: string,
   now: number
 ): Promise<void> {
-  if (activeEngine !== 'mysql' || !mysqlPool) {
+  if (activeEngine !== 'mysql' || !mysqlPool || !hasTable('document_sequences')) {
     return;
   }
   const cacheKey = `${scopeType}:${fiscalYear}:${scopeKey}`;
@@ -1578,7 +1870,12 @@ async function ensureSequenceRowCommitted(
         await mysqlPool!.execute(
           `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
            VALUES (?, ?, ?, 0, ?)`,
-          [scopeType, fiscalYear, scopeKey, now]
+          [
+            scopeType,
+            fiscalYear,
+            scopeKey,
+            formatDbTimestamp('document_sequences', 'updated_at', now),
+          ]
         );
         initializedSequenceScopes.add(cacheKey);
         return;
@@ -1607,10 +1904,10 @@ async function ensureSequenceRowCommitted(
  *   2. เลขที่รายงานขอซื้อ/ขอจ้าง (`consideration_number`)
  *   3. เลขที่ผลพิจารณา/ตรวจรับพัสดุ (`delivery_note_no`)
  *
- * ความปลอดภัยระดับ Database Concurrency บน MySQL:
- *   - เตรียมแถวเริ่มต้นผ่าน `ensureSequenceRowCommitted` แบบ Auto-Commit หากยังไม่เคยมีแถวของปีงบประมาณนี้
- *   - ล็อกแถวด้วย `SELECT current_seq ... FOR UPDATE` (`LOCK_X | LOCK_REC_NOT_GAP`)
- *   - คำนวณ `nextSeq = Math.max(maxNum, storedSeq) + 1` (ไม่ลดค่า current_seq และไม่นำเลขที่ลบแล้วกลับมาใช้ซ้ำ)
+ * รองรับทั้งฐานข้อมูลที่มีตาราง `document_sequences` และฐานข้อมูล Legacy 8 ตาราง:
+ *   - กรณีมีตาราง `document_sequences`: ล็อกแถวด้วย `SELECT current_seq ... FOR UPDATE`
+ *   - กรณีฐานข้อมูล Legacy 8 ตาราง: ใช้ `legacySeqMutex` ร่วมกับ InnoDB Row Lock บนตาราง `departments` (`SELECT id FROM departments ... FOR UPDATE`)
+ *     และ `legacyInMemorySequences` เพื่อป้องกันเลขซ้ำและไม่นำเลขที่ถูกลบแล้วกลับมาใช้ซ้ำ
  */
 export async function generateMasterSequenceTx(
   tx: DbTransaction,
@@ -1620,119 +1917,175 @@ export async function generateMasterSequenceTx(
     requestDate?: string | null;
   }
 ): Promise<string> {
-  let prefix = options.explicitPrefix?.trim() || '';
-  if (!prefix) {
-    let deptRows: DbRow[] = [];
-    if (options.deptId) {
-      deptRows = await tx.query(
-        `SELECT request_prefix FROM departments WHERE id = ?`,
-        [options.deptId]
+  const executeCore = async (): Promise<string> => {
+    let prefix = options.explicitPrefix?.trim() || '';
+    if (!prefix) {
+      let deptRows: DbRow[] = [];
+      if (options.deptId) {
+        deptRows = await tx.query(
+          `SELECT * FROM departments WHERE id = ? FOR UPDATE`,
+          [options.deptId]
+        );
+      }
+      if (deptRows.length === 0) {
+        deptRows = await tx.query(
+          `SELECT * FROM departments ORDER BY id LIMIT 1 FOR UPDATE`
+        );
+      }
+      const rawPrefix = deptRows[0]?.request_prefix || deptRows[0]?.doc_prefix;
+      prefix = String(rawPrefix || '').trim() || 'สพ.';
+    } else if (!hasTable('document_sequences') && options.deptId) {
+      await tx.query(`SELECT id FROM departments WHERE id = ? FOR UPDATE`, [options.deptId]);
+    }
+
+    const formattedPrefix = prefix.endsWith('/') ? prefix : `${prefix}/`;
+    const targetDate = normalizeDbDate(options.requestDate) || new Date().toISOString().split('T')[0];
+    const fy = getFiscalYear(targetDate);
+    const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
+    const now = Date.now();
+    const seqTableExists = hasTable('document_sequences');
+    const hasProcFy = hasColumn('procurements', 'fiscal_year');
+    const hasConsProcId = hasColumn('considerations', 'procurement_id');
+    const hasRecvProcId = hasColumn('receivings', 'procurement_id');
+    const memoryKey = `MASTER_SEQ:${fy}:${formattedPrefix}`;
+
+    let storedSeq = legacyInMemorySequences.get(memoryKey) ?? 0;
+
+    if (seqTableExists) {
+      await ensureSequenceRowCommitted('MASTER_SEQ', fy, formattedPrefix, now);
+
+      let seqRows = await tx.query<{ current_seq: number }>(
+        `SELECT current_seq FROM document_sequences
+         WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
+        [fy, formattedPrefix]
+      );
+
+      if (seqRows.length === 0) {
+        await tx.execute(
+          `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
+           VALUES ('MASTER_SEQ', ?, ?, 0, ?)`,
+          [fy, formattedPrefix, formatDbTimestamp('document_sequences', 'updated_at', now)]
+        );
+        seqRows = await tx.query<{ current_seq: number }>(
+          `SELECT current_seq FROM document_sequences
+           WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
+          [fy, formattedPrefix]
+        );
+      }
+      if (seqRows[0]) {
+        storedSeq = Math.max(storedSeq, Number(seqRows[0].current_seq));
+      }
+    }
+
+    const pattern = `${prefix}%`;
+
+    const rowsP = hasProcFy
+      ? await tx.query<{ val: string }>(
+          `SELECT request_id AS val FROM procurements
+           WHERE request_id LIKE ?
+             AND (request_date BETWEEN ? AND ? OR request_date BETWEEN ? AND ? OR fiscal_year = ?)`,
+          [pattern, start, end, thaiStart, thaiEnd, fy]
+        )
+      : await tx.query<{ val: string }>(
+          `SELECT request_id AS val FROM procurements
+           WHERE request_id LIKE ?
+             AND (request_date BETWEEN ? AND ? OR request_date BETWEEN ? AND ?)`,
+          [pattern, start, end, thaiStart, thaiEnd]
+        );
+
+    const rowsC = await tx.query<{ val: string }>(
+      `SELECT consideration_number AS val FROM considerations
+       WHERE consideration_number LIKE ?
+         AND (consideration_date BETWEEN ? AND ? OR consideration_date BETWEEN ? AND ?)`,
+      [pattern, start, end, thaiStart, thaiEnd]
+    );
+
+    const rowsR = await tx.query<{ val: string }>(
+      `SELECT delivery_note_no AS val FROM receivings
+       WHERE delivery_note_no LIKE ?
+         AND (receive_date BETWEEN ? AND ? OR receive_date BETWEEN ? AND ?)`,
+      [pattern, start, end, thaiStart, thaiEnd]
+    );
+
+    const consJoinClause = hasConsProcId
+      ? '(c.procurement_id = p.id OR (c.procurement_id IS NULL AND c.request_id = p.request_id))'
+      : 'c.request_id = p.request_id';
+    const recvJoinClause = hasRecvProcId
+      ? '(r.procurement_id = p.id OR (r.procurement_id IS NULL AND r.request_id = p.request_id))'
+      : 'r.request_id = p.request_id';
+
+    const linkedC = hasProcFy
+      ? await tx.query<{ val: string }>(
+          `SELECT c.consideration_number AS val
+           FROM considerations c
+           JOIN procurements p ON ${consJoinClause}
+           WHERE c.consideration_number LIKE ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)`,
+          [pattern, start, end, thaiStart, thaiEnd, fy]
+        )
+      : await tx.query<{ val: string }>(
+          `SELECT c.consideration_number AS val
+           FROM considerations c
+           JOIN procurements p ON ${consJoinClause}
+           WHERE c.consideration_number LIKE ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)`,
+          [pattern, start, end, thaiStart, thaiEnd]
+        );
+
+    const linkedR = hasProcFy
+      ? await tx.query<{ val: string }>(
+          `SELECT r.delivery_note_no AS val
+           FROM receivings r
+           JOIN procurements p ON ${recvJoinClause}
+           WHERE r.delivery_note_no LIKE ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)`,
+          [pattern, start, end, thaiStart, thaiEnd, fy]
+        )
+      : await tx.query<{ val: string }>(
+          `SELECT r.delivery_note_no AS val
+           FROM receivings r
+           JOIN procurements p ON ${recvJoinClause}
+           WHERE r.delivery_note_no LIKE ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)`,
+          [pattern, start, end, thaiStart, thaiEnd]
+        );
+
+    let maxNum = 0;
+    for (const row of [...rowsP, ...rowsC, ...rowsR, ...linkedC, ...linkedR]) {
+      const num = parseMasterSequenceNumber(row.val);
+      if (num > maxNum) maxNum = num;
+    }
+
+    const nextSeq = Math.max(maxNum, storedSeq) + 1;
+    legacyInMemorySequences.set(memoryKey, nextSeq);
+
+    if (seqTableExists) {
+      await tx.execute(
+        `UPDATE document_sequences
+         SET current_seq = ?, updated_at = ?
+         WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? AND current_seq < ?`,
+        [
+          nextSeq,
+          formatDbTimestamp('document_sequences', 'updated_at', now),
+          fy,
+          formattedPrefix,
+          nextSeq,
+        ]
       );
     }
-    if (deptRows.length === 0) {
-      deptRows = await tx.query(
-        `SELECT request_prefix FROM departments WHERE request_prefix IS NOT NULL AND request_prefix != '' ORDER BY id LIMIT 1`
-      );
-    }
-    prefix = deptRows[0]?.request_prefix?.trim() || 'สพ.';
+
+    return formatMasterSequenceNumber(formattedPrefix, nextSeq);
+  };
+
+  if (!hasTable('document_sequences')) {
+    return legacySeqMutex.runExclusive(executeCore);
   }
-
-  const formattedPrefix = prefix.endsWith('/') ? prefix : `${prefix}/`;
-  const targetDate = options.requestDate || new Date().toISOString().split('T')[0];
-  const fy = getFiscalYear(targetDate);
-  const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
-  const now = Date.now();
-
-  await ensureSequenceRowCommitted('MASTER_SEQ', fy, formattedPrefix, now);
-
-  // 1. ล็อกแถวลำดับเลขในระดับฐานข้อมูล (Row-Level Exclusive Lock) ก่อนเป็นอันดับแรก
-  let seqRows = await tx.query<{ current_seq: number }>(
-    `SELECT current_seq FROM document_sequences
-     WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
-    [fy, formattedPrefix]
-  );
-
-  // 2. เฉพาะกรณีที่ยังไม่มีแถว (เช่น บน SQLite หรือเพิ่งถูกลบ) จึงสร้างแถวเริ่มต้นแล้วล็อกซ้ำ
-  if (seqRows.length === 0) {
-    await tx.execute(
-      `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
-       VALUES ('MASTER_SEQ', ?, ?, 0, ?)`,
-      [fy, formattedPrefix, now]
-    );
-    seqRows = await tx.query<{ current_seq: number }>(
-      `SELECT current_seq FROM document_sequences
-       WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
-      [fy, formattedPrefix]
-    );
-  }
-
-  const pattern = `${prefix}%`;
-
-  // 3. ตรวจสอบค่าลำดับสูงสุดที่มีอยู่ในทั้ง 3 ตาราง (procurements, considerations, receivings)
-  const rowsP = await tx.query<{ val: string }>(
-    `SELECT request_id AS val FROM procurements
-     WHERE request_id LIKE ?
-       AND (request_date BETWEEN ? AND ? OR request_date BETWEEN ? AND ? OR fiscal_year = ?)`,
-    [pattern, start, end, thaiStart, thaiEnd, fy]
-  );
-
-  const rowsC = await tx.query<{ val: string }>(
-    `SELECT consideration_number AS val FROM considerations
-     WHERE consideration_number LIKE ?
-       AND (consideration_date BETWEEN ? AND ? OR consideration_date BETWEEN ? AND ?)`,
-    [pattern, start, end, thaiStart, thaiEnd]
-  );
-
-  const rowsR = await tx.query<{ val: string }>(
-    `SELECT delivery_note_no AS val FROM receivings
-     WHERE delivery_note_no LIKE ?
-       AND (receive_date BETWEEN ? AND ? OR receive_date BETWEEN ? AND ?)`,
-    [pattern, start, end, thaiStart, thaiEnd]
-  );
-
-  const linkedC = await tx.query<{ val: string }>(
-    `SELECT c.consideration_number AS val
-     FROM considerations c
-     JOIN procurements p ON c.procurement_id = p.id
-     WHERE c.consideration_number LIKE ?
-       AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)`,
-    [pattern, start, end, thaiStart, thaiEnd, fy]
-  );
-
-  const linkedR = await tx.query<{ val: string }>(
-    `SELECT r.delivery_note_no AS val
-     FROM receivings r
-     JOIN procurements p ON r.procurement_id = p.id
-     WHERE r.delivery_note_no LIKE ?
-       AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)`,
-    [pattern, start, end, thaiStart, thaiEnd, fy]
-  );
-
-  let maxNum = 0;
-  for (const row of [...rowsP, ...rowsC, ...rowsR, ...linkedC, ...linkedR]) {
-    const num = parseMasterSequenceNumber(row.val);
-    if (num > maxNum) maxNum = num;
-  }
-
-  const storedSeq = seqRows[0] ? Number(seqRows[0].current_seq) : 0;
-  const nextSeq = Math.max(maxNum, storedSeq) + 1;
-
-  // 4. อัปเดตค่าลำดับล่าสุดโดยห้ามลดค่า current_seq เด็ดขาด
-  await tx.execute(
-    `UPDATE document_sequences
-     SET current_seq = ?, updated_at = ?
-     WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ? AND current_seq < ?`,
-    [nextSeq, now, fy, formattedPrefix, nextSeq]
-  );
-
-  return formatMasterSequenceNumber(formattedPrefix, nextSeq);
+  return executeCore();
 }
 
 /**
  * ฟังก์ชันออกเลขทะเบียนสั่งซื้อ (PO) / สั่งจ้าง (HO) / เลขอ้างอิง (OTHER) ภายใน Transaction
- * - เตรียมแถวเริ่มต้นผ่าน `ensureSequenceRowCommitted` แบบ Auto-Commit
- * - ล็อกแถวลำดับเลขด้วย `SELECT ... FOR UPDATE` ก่อนเพื่อหลีกเลี่ยง S-to-X Lock Upgrade Deadlock บน MySQL InnoDB
- * - ป้องกันเลขซ้ำในระดับฐานข้อมูล MySQL แม้มีการส่งคำขอพร้อมกัน 100 รายการ
+ * รองรับทั้งฐานข้อมูลที่มีตาราง `document_sequences` และฐานข้อมูล Legacy 8 ตาราง
  */
 export async function generateOfficialNumberTx(
   tx: DbTransaction,
@@ -1747,87 +2100,127 @@ export async function generateOfficialNumberTx(
     return null;
   }
 
-  let wgId = 'default_wg';
-  let wgPrefix: string | null = null;
+  const executeCore = async (): Promise<string | null> => {
+    let wgId = 'default_wg';
+    let wgPrefix: string | null = null;
 
-  if (options.departmentId) {
-    const wgRows = await tx.query<{ wg_id: string; wg_prefix: string }>(
-      `SELECT w.id AS wg_id, w.prefix AS wg_prefix
-       FROM departments d
-       LEFT JOIN work_groups w ON d.work_group_id = w.id
-       WHERE d.id = ?`,
-      [options.departmentId]
-    );
-    if (wgRows.length > 0 && wgRows[0].wg_id) {
-      wgId = wgRows[0].wg_id;
-      wgPrefix = wgRows[0].wg_prefix;
+    if (options.departmentId) {
+      const wgRows = await tx.query<{ wg_id: string; wg_prefix: string }>(
+        `SELECT w.id AS wg_id, w.prefix AS wg_prefix
+         FROM departments d
+         LEFT JOIN work_groups w ON d.work_group_id = w.id
+         WHERE d.id = ? FOR UPDATE`,
+        [options.departmentId]
+      );
+      if (wgRows.length > 0 && wgRows[0].wg_id) {
+        wgId = wgRows[0].wg_id;
+        wgPrefix = wgRows[0].wg_prefix;
+      }
     }
+
+    const resolvedPrefix = resolveWorkGroupPrefix(options.type, wgPrefix);
+    const cleanDate = normalizeDbDate(options.requestDate) || new Date().toISOString().split('T')[0];
+    const fy = getFiscalYear(cleanDate);
+    const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
+    const scopeType = `OFFICIAL_${options.type}`;
+    const scopeKey = `${wgId}:${resolvedPrefix}`;
+    const now = Date.now();
+    const seqTableExists = hasTable('document_sequences');
+    const hasProcFy = hasColumn('procurements', 'fiscal_year');
+    const memoryKey = `${scopeType}:${fy}:${scopeKey}`;
+
+    let storedSeq = legacyInMemorySequences.get(memoryKey) ?? 0;
+
+    if (seqTableExists) {
+      await ensureSequenceRowCommitted(scopeType, fy, scopeKey, now);
+
+      let seqRows = await tx.query<{ current_seq: number }>(
+        `SELECT current_seq FROM document_sequences
+         WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
+        [scopeType, fy, scopeKey]
+      );
+
+      if (seqRows.length === 0) {
+        await tx.execute(
+          `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
+           VALUES (?, ?, ?, 0, ?)`,
+          [
+            scopeType,
+            fy,
+            scopeKey,
+            formatDbTimestamp('document_sequences', 'updated_at', now),
+          ]
+        );
+        seqRows = await tx.query<{ current_seq: number }>(
+          `SELECT current_seq FROM document_sequences
+           WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
+          [scopeType, fy, scopeKey]
+        );
+      }
+      if (seqRows[0]) {
+        storedSeq = Math.max(storedSeq, Number(seqRows[0].current_seq));
+      }
+    }
+
+    const existingRows = hasProcFy
+      ? await tx.query<{ official_number: string }>(
+          `SELECT p.official_number
+           FROM procurements p
+           LEFT JOIN departments d ON p.department_id = d.id
+           WHERE (d.work_group_id = ? OR ? = 'default_wg')
+             AND p.type = ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)
+             AND p.official_number LIKE ?`,
+          [wgId, wgId, options.type, start, end, thaiStart, thaiEnd, fy, `${resolvedPrefix}%`]
+        )
+      : await tx.query<{ official_number: string }>(
+          `SELECT p.official_number
+           FROM procurements p
+           LEFT JOIN departments d ON p.department_id = d.id
+           WHERE (d.work_group_id = ? OR ? = 'default_wg')
+             AND p.type = ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)
+             AND p.official_number LIKE ?`,
+          [wgId, wgId, options.type, start, end, thaiStart, thaiEnd, `${resolvedPrefix}%`]
+        );
+
+    let maxNum = 0;
+    for (const row of existingRows) {
+      const num = parseOfficialRunningNumber(row.official_number, resolvedPrefix);
+      if (num > maxNum) maxNum = num;
+    }
+
+    const nextSeq = Math.max(maxNum, storedSeq) + 1;
+    legacyInMemorySequences.set(memoryKey, nextSeq);
+
+    if (seqTableExists) {
+      await tx.execute(
+        `UPDATE document_sequences
+         SET current_seq = ?, updated_at = ?
+         WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? AND current_seq < ?`,
+        [
+          nextSeq,
+          formatDbTimestamp('document_sequences', 'updated_at', now),
+          scopeType,
+          fy,
+          scopeKey,
+          nextSeq,
+        ]
+      );
+    }
+
+    return formatOfficialNumber(options.type, resolvedPrefix, nextSeq, fy);
+  };
+
+  if (!hasTable('document_sequences')) {
+    return legacySeqMutex.runExclusive(executeCore);
   }
-
-  const resolvedPrefix = resolveWorkGroupPrefix(options.type, wgPrefix);
-  const fy = getFiscalYear(options.requestDate);
-  const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
-  const scopeType = `OFFICIAL_${options.type}`;
-  const scopeKey = `${wgId}:${resolvedPrefix}`;
-  const now = Date.now();
-
-  await ensureSequenceRowCommitted(scopeType, fy, scopeKey, now);
-
-  // 1. ล็อกแถวลำดับเลขด้วย SELECT ... FOR UPDATE ก่อน (ป้องกัน S-to-X Lock Upgrade Deadlock บน MySQL InnoDB)
-  let seqRows = await tx.query<{ current_seq: number }>(
-    `SELECT current_seq FROM document_sequences
-     WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
-    [scopeType, fy, scopeKey]
-  );
-
-  // 2. เฉพาะเมื่อยังไม่มีแถวจึงรัน INSERT IGNORE แล้วล็อกแถวด้วย SELECT ... FOR UPDATE
-  if (seqRows.length === 0) {
-    await tx.execute(
-      `INSERT IGNORE INTO document_sequences (scope_type, fiscal_year, scope_key, current_seq, updated_at)
-       VALUES (?, ?, ?, 0, ?)`,
-      [scopeType, fy, scopeKey, now]
-    );
-    seqRows = await tx.query<{ current_seq: number }>(
-      `SELECT current_seq FROM document_sequences
-       WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? FOR UPDATE`,
-      [scopeType, fy, scopeKey]
-    );
-  }
-
-  // 3. ตรวจสอบเลขลำดับสูงสุดที่มีอยู่ในตาราง procurements
-  const existingRows = await tx.query<{ official_number: string }>(
-    `SELECT p.official_number
-     FROM procurements p
-     LEFT JOIN departments d ON p.department_id = d.id
-     WHERE (d.work_group_id = ? OR ? = 'default_wg')
-       AND p.type = ?
-       AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)
-       AND p.official_number LIKE ?`,
-    [wgId, wgId, options.type, start, end, thaiStart, thaiEnd, fy, `${resolvedPrefix}%`]
-  );
-
-  let maxNum = 0;
-  for (const row of existingRows) {
-    const num = parseOfficialRunningNumber(row.official_number, resolvedPrefix);
-    if (num > maxNum) maxNum = num;
-  }
-
-  const storedSeq = seqRows[0] ? Number(seqRows[0].current_seq) : 0;
-  const nextSeq = Math.max(maxNum, storedSeq) + 1;
-
-  // 4. บันทึกค่าลำดับใหม่โดยห้ามลดค่า current_seq
-  await tx.execute(
-    `UPDATE document_sequences
-     SET current_seq = ?, updated_at = ?
-     WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ? AND current_seq < ?`,
-    [nextSeq, now, scopeType, fy, scopeKey, nextSeq]
-  );
-
-  return formatOfficialNumber(options.type, resolvedPrefix, nextSeq, fy);
+  return executeCore();
 }
 
 /**
  * ฟังก์ชันตรวจสอบการลงวันที่ย้อนหลัง (Backdated Chronology Warning Guard)
+ * รองรับทั้งกรณีที่มีและไม่มีคอลัมน์ `procurements.fiscal_year`
  */
 export async function checkBackdatedChronologyTx(
   tx: DbTransaction,
@@ -1849,18 +2242,34 @@ export async function checkBackdatedChronologyTx(
   const wgId = deptRows[0]?.work_group_id;
   if (!wgId) return { valid: true };
 
-  const fy = getFiscalYear(options.requestDate);
-  const rows = await tx.query<{ official_number: string; request_date: string }>(
-    `SELECT p.official_number, p.request_date
-     FROM procurements p
-     JOIN departments d ON p.department_id = d.id
-     WHERE d.work_group_id = ?
-       AND p.type = ?
-       AND p.fiscal_year = ?
-       AND p.is_deleted = 0
-       AND p.official_number IS NOT NULL`,
-    [wgId, options.type, fy]
-  );
+  const cleanReqDate = normalizeDbDate(options.requestDate);
+  const fy = getFiscalYear(cleanReqDate);
+  const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
+  const hasProcFy = hasColumn('procurements', 'fiscal_year');
+
+  const rows = hasProcFy
+    ? await tx.query<{ official_number: string; request_date: string }>(
+        `SELECT p.official_number, p.request_date
+         FROM procurements p
+         JOIN departments d ON p.department_id = d.id
+         WHERE d.work_group_id = ?
+           AND p.type = ?
+           AND (p.fiscal_year = ? OR p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)
+           AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
+           AND p.official_number IS NOT NULL`,
+        [wgId, options.type, fy, start, end, thaiStart, thaiEnd]
+      )
+    : await tx.query<{ official_number: string; request_date: string }>(
+        `SELECT p.official_number, p.request_date
+         FROM procurements p
+         JOIN departments d ON p.department_id = d.id
+         WHERE d.work_group_id = ?
+           AND p.type = ?
+           AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)
+           AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
+           AND p.official_number IS NOT NULL`,
+        [wgId, options.type, start, end, thaiStart, thaiEnd]
+      );
 
   if (rows.length === 0) return { valid: true };
 
@@ -1870,14 +2279,17 @@ export async function checkBackdatedChronologyTx(
     const num = parseOfficialRunningNumber(r.official_number);
     if (num > maxNum) {
       maxNum = num;
-      latestRecord = r;
+      latestRecord = {
+        official_number: r.official_number,
+        request_date: normalizeDbDate(r.request_date),
+      };
     }
   }
 
-  if (latestRecord && options.requestDate < latestRecord.request_date) {
+  if (latestRecord && cleanReqDate < latestRecord.request_date) {
     return {
       valid: false,
-      message: `วันที่คำขอ (${options.requestDate}) ย้อนหลังกว่าเลขที่ล่าสุดของกลุ่มงาน (${latestRecord.official_number} ลงวันที่ ${latestRecord.request_date}) ยืนยันการออกเลขทะเบียนหรือไม่?`,
+      message: `วันที่คำขอ (${cleanReqDate}) ย้อนหลังกว่าเลขที่ล่าสุดของกลุ่มงาน (${latestRecord.official_number} ลงวันที่ ${latestRecord.request_date}) ยืนยันการออกเลขทะเบียนหรือไม่?`,
     };
   }
 
