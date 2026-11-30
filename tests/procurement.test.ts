@@ -36,11 +36,16 @@ import {
   generateOfficialNumberTx,
   getActiveDbEngine,
   getMigrationPlan,
+  initializeMysqlConnectionSession,
+  MYSQL_REQUIRED_CHARSET,
+  MYSQL_REQUIRED_COLLATION,
+  MYSQL_SESSION_INIT_SQL,
   resetTestDatabase,
   runSafeMigrations,
   validateDatabaseCompatibility,
   validateProductionDatabaseEnv,
   withTransaction,
+  wrapMysqlPoolWithUtf8mb4,
 } from '../backend/db';
 import {
   extractMasterSequencePrefix,
@@ -2292,5 +2297,403 @@ describe('Part 5: Built-in System Update & Background Service Suite (SAM-DEV V1.
     }
   });
 });
+
+describe('Part 6: Thai Character Encoding & MariaDB init_connect tis620 Override Protection (BUG FIX 04)', () => {
+  it('enforces SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci and verifies session variables on every newly created, concurrent, and recreated pool connection before any query, prepared statement, or transaction executes', async () => {
+    const dbSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'backend/db.ts'),
+      'utf8'
+    );
+    // 1. Retain mysql2 charset: 'utf8mb4' alongside explicit session initialization
+    expect(dbSource).toContain("charset: 'utf8mb4'");
+    expect(dbSource).toContain(
+      "export const MYSQL_SESSION_INIT_SQL = 'SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci'"
+    );
+
+    // 2. Simulate a MariaDB 10.11 Pool where global init_connect = 'SET NAMES tis620'
+    //    overrides every newly created or reset connection to tis620 / tis620_thai_ci
+    const EventEmitter = (await import('events')).EventEmitter;
+    let nextConnId = 0;
+
+    class SimulatedMariaDbConnection extends EventEmitter {
+      public readonly id: number;
+      public charsetClient = 'tis620';
+      public charsetConnection = 'tis620';
+      public charsetResults = 'tis620';
+      public collationConnection = 'tis620_thai_ci';
+      public commandLog: string[] = [];
+      public destroyed = false;
+      public releasedCount = 0;
+      public inTx = false;
+      public refuseUtf8mb4 = false;
+      public failInitWithError = false;
+      public readonly connection: SimulatedMariaDbConnection;
+
+      constructor() {
+        super();
+        nextConnId += 1;
+        this.id = nextConnId;
+        this.connection = this;
+      }
+
+      async query(sql: string, params?: any[]): Promise<[any, any]> {
+        const cleanSql = String(sql).trim();
+        this.commandLog.push(`query:${cleanSql}`);
+
+        if (cleanSql.toUpperCase() === MYSQL_SESSION_INIT_SQL.toUpperCase()) {
+          if (this.failInitWithError) {
+            throw new Error('Simulated session initialization error');
+          }
+          if (!this.refuseUtf8mb4) {
+            this.charsetClient = 'utf8mb4';
+            this.charsetConnection = 'utf8mb4';
+            this.charsetResults = 'utf8mb4';
+            this.collationConnection = 'utf8mb4_unicode_ci';
+          }
+          return [{ affectedRows: 0 }, []];
+        }
+
+        if (cleanSql.includes('@@character_set_client')) {
+          return [
+            [
+              {
+                character_set_client: this.charsetClient,
+                character_set_connection: this.charsetConnection,
+                character_set_results: this.charsetResults,
+                collation_connection: this.collationConnection,
+              },
+            ],
+            [],
+          ];
+        }
+
+        // Assert initialization completed BEFORE any app SELECT/INSERT/UPDATE ran
+        if (
+          this.charsetClient !== 'utf8mb4' ||
+          this.charsetConnection !== 'utf8mb4' ||
+          this.charsetResults !== 'utf8mb4' ||
+          this.collationConnection !== 'utf8mb4_unicode_ci'
+        ) {
+          throw new Error(
+            `MOJIBAKE_BUG: query executed while session was ${this.charsetClient}/${this.collationConnection}`
+          );
+        }
+
+        return [[{ echo: params?.[0] ?? 'ok', connId: this.id }], []];
+      }
+
+      async execute(sql: string, params?: any[]): Promise<[any, any]> {
+        const cleanSql = String(sql).trim();
+        this.commandLog.push(`execute:${cleanSql}`);
+        if (
+          this.charsetClient !== 'utf8mb4' ||
+          this.charsetConnection !== 'utf8mb4' ||
+          this.charsetResults !== 'utf8mb4' ||
+          this.collationConnection !== 'utf8mb4_unicode_ci'
+        ) {
+          throw new Error(
+            `MOJIBAKE_BUG: prepared statement executed while session was ${this.charsetClient}/${this.collationConnection}`
+          );
+        }
+        return [{ affectedRows: 1, echo: params?.[0] ?? null }, []];
+      }
+
+      async beginTransaction() {
+        this.commandLog.push('beginTransaction');
+        this.inTx = true;
+      }
+
+      async commit() {
+        this.commandLog.push('commit');
+        this.inTx = false;
+      }
+
+      async rollback() {
+        this.commandLog.push('rollback');
+        this.inTx = false;
+      }
+
+      reset() {
+        this.charsetClient = 'tis620';
+        this.charsetConnection = 'tis620';
+        this.charsetResults = 'tis620';
+        this.collationConnection = 'tis620_thai_ci';
+      }
+
+      destroy() {
+        this.destroyed = true;
+        this.emit('close');
+      }
+
+      release() {
+        this.releasedCount += 1;
+        if (!this.destroyed) {
+          poolReleaseHandler(this);
+        }
+      }
+    }
+
+    const freeConns: SimulatedMariaDbConnection[] = [];
+    const allCreatedConns: SimulatedMariaDbConnection[] = [];
+    let forceNewMode = true;
+    const poolReleaseHandler = (c: SimulatedMariaDbConnection) => {
+      freeConns.push(c);
+    };
+
+    const rawFakePool: any = {
+      async getConnection() {
+        if (!forceNewMode && freeConns.length > 0) {
+          const reused = freeConns.shift()!;
+          if (!reused.destroyed) return reused;
+        }
+        const created = new SimulatedMariaDbConnection();
+        allCreatedConns.push(created);
+        return created;
+      },
+      async end() {
+        freeConns.length = 0;
+      },
+    };
+
+    const wrappedPool = wrapMysqlPoolWithUtf8mb4(rawFakePool);
+
+    // Verify 5 distinct concurrent pool connections (not only the first!) initialize utf8mb4 BEFORE app queries
+    await Promise.all([
+      wrappedPool.query('SELECT ? AS text_val', ['โรงพยาบาลสามชุก']),
+      wrappedPool.execute('INSERT INTO procurements (id, remarks) VALUES (?, ?)', ['p1', 'เวชภัณฑ์ปลอดเชื้อ']),
+      wrappedPool.execute('UPDATE procurements SET company = ? WHERE id = ?', ['บริษัท ไทยจำกัด', 'p1']),
+      wrappedPool.query('SELECT 1'),
+      (async () => {
+        const txConn: any = await wrappedPool.getConnection();
+        try {
+          await txConn.beginTransaction();
+          await txConn.execute('INSERT INTO audit_logs (id, details) VALUES (?, ?)', ['a1', 'บันทึกภาษาไทย']);
+          await txConn.commit();
+        } finally {
+          txConn.release();
+        }
+      })(),
+    ]);
+
+    expect(allCreatedConns.length).toBe(5);
+    for (const c of allCreatedConns) {
+      expect(c.charsetClient).toBe(MYSQL_REQUIRED_CHARSET);
+      expect(c.charsetConnection).toBe(MYSQL_REQUIRED_CHARSET);
+      expect(c.charsetResults).toBe(MYSQL_REQUIRED_CHARSET);
+      expect(c.collationConnection).toBe(MYSQL_REQUIRED_COLLATION);
+      expect(c.commandLog[0]).toBe(`query:${MYSQL_SESSION_INIT_SQL}`);
+      expect(c.commandLog[1]).toContain('@@character_set_client');
+      expect(c.releasedCount).toBe(1);
+    }
+
+    // Verify connection recreation & reset() re-initialization across all idle connections
+    forceNewMode = false;
+    for (const c of allCreatedConns) {
+      c.reset(); // Simulates server/pool resetting every connection back to tis620 init_connect
+      expect(c.charsetClient).toBe('tis620');
+    }
+
+    const firstConn = allCreatedConns[0];
+    // Re-acquiring from pool must re-run SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci before executing query
+    await wrappedPool.query('SELECT ? AS after_reset', ['สพ ๐๐๓๓.๐๖/๑๔/๑']);
+    expect(firstConn.charsetClient).toBe('utf8mb4');
+    expect(firstConn.collationConnection).toBe('utf8mb4_unicode_ci');
+
+    // Simulate connection drop ('end' event) -> new connection created and initialized
+    firstConn.emit('end');
+    firstConn.destroyed = true;
+    const beforeDropCount = allCreatedConns.length;
+    forceNewMode = true;
+    await wrappedPool.query('SELECT ? AS recreated', ['จัดซื้อวัสดุการแพทย์']);
+    expect(allCreatedConns.length).toBe(beforeDropCount + 1);
+    const recreatedConn = allCreatedConns[allCreatedConns.length - 1];
+    expect(recreatedConn.commandLog[0]).toBe(`query:${MYSQL_SESSION_INIT_SQL}`);
+    expect(recreatedConn.charsetClient).toBe('utf8mb4');
+
+    // Verify Fail-Safe behavior when session remains tis620 or initialization throws
+    const badTis620Conn = new SimulatedMariaDbConnection();
+    badTis620Conn.refuseUtf8mb4 = true;
+    await expect(initializeMysqlConnectionSession(badTis620Conn)).rejects.toThrow(
+      /session charset verification failed/i
+    );
+    expect(badTis620Conn.destroyed).toBe(true);
+
+    const errInitConn = new SimulatedMariaDbConnection();
+    errInitConn.failInitWithError = true;
+    await expect(initializeMysqlConnectionSession(errInitConn)).rejects.toThrow(
+      /Simulated session initialization error/i
+    );
+    expect(errInitConn.destroyed).toBe(true);
+  });
+
+  it('preserves exact Unicode & UTF-8 byte equality for Thai text across SELECT, INSERT, UPDATE, PO/HO records, and transactions without altering existing records', async () => {
+    await resetTestDatabase(':memory:');
+    const thaiApp = await createApp({ skipVite: true });
+
+    const officerLogin = await request(thaiApp)
+      .post('/api/Procurement/auth/login')
+      .send({ username: 'officer', password: 'Officer@2570' });
+    expect(officerLogin.status).toBe(200);
+    const token = officerLogin.body.token;
+
+    // If running against live MariaDB/MySQL, directly verify session variables and concurrent pool connections
+    if (getActiveDbEngine() === 'mysql') {
+      const sessChecks = await Promise.all(
+        Array.from({ length: 6 }, () =>
+          dbQuery<{
+            cs_client: string;
+            cs_connection: string;
+            cs_results: string;
+            collation_conn: string;
+          }>(
+            `SELECT @@character_set_client AS cs_client,
+                    @@character_set_connection AS cs_connection,
+                    @@character_set_results AS cs_results,
+                    @@collation_connection AS collation_conn`
+          )
+        )
+      );
+      for (const rows of sessChecks) {
+        expect(rows[0].cs_client.toLowerCase()).toBe('utf8mb4');
+        expect(rows[0].cs_connection.toLowerCase()).toBe('utf8mb4');
+        expect(rows[0].cs_results.toLowerCase()).toBe('utf8mb4');
+        expect(rows[0].collation_conn.toLowerCase()).toBe('utf8mb4_unicode_ci');
+      }
+    }
+
+    // Verify seeded existing Thai record remains intact with exact UTF-8 bytes
+    const existingSeedRows = await dbQuery<{ company: string; remarks: string }>(
+      `SELECT company, remarks FROM procurements WHERE id = ?`,
+      ['proc_seed_1']
+    );
+    expect(existingSeedRows).toHaveLength(1);
+    const expectedExistingCompany = 'หจก. สุพรรณบุรี สเตชั่นเนอรี่ แอนด์ ซัพพลาย';
+    expect(existingSeedRows[0].company).toBe(expectedExistingCompany);
+    expect(
+      Buffer.from(existingSeedRows[0].company, 'utf8').equals(
+        Buffer.from(expectedExistingCompany, 'utf8')
+      )
+    ).toBe(true);
+
+    // Complex Thai Unicode strings (vowels above/below, tone marks, Thai numerals, parentheses)
+    const poCompany = 'บริษัท โรงพยาบาลสามชุก เวชภัณฑ์ จำกัด (มหาชน) — สาขาที่ ๑';
+    const poRemarks = 'จัดซื้อชุดน้ำยาตรวจวิเคราะห์ทางห้องปฏิบัติการ (กุมภาพันธ์ ๒๕๗๐) น้ำเกลือ 0.9%';
+    const hoCompany = 'หจก. สุพรรณบุรี วิศวกรรมบริการ และซ่อมบำรุงเครื่องมือแพทย์';
+    const hoRemarks = 'จ้างเหมาบำรุงรักษาเครื่องเอกซเรย์และระบบปรับอากาศปลอดเชื้อ (HO)';
+
+    // INSERT PO & HO via HTTP API (uses withTransaction + INSERT + SELECT)
+    const createPoRes = await request(thaiApp)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        requestDate: '2026-11-20',
+        category: 'วัสดุการแพทย์',
+        itemCount: 5,
+        amount: 18500.75,
+        company: poCompany,
+        remarks: poRemarks,
+        type: 'PURCHASE',
+        force: true,
+      });
+    expect(createPoRes.status).toBe(201);
+    expect(createPoRes.body.officialNumber).toMatch(/^พด\.\s+\d+\/2570$/);
+
+    const getPoRes = await request(thaiApp)
+      .get(`/api/Procurement/procurements/${createPoRes.body.id}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(getPoRes.status).toBe(200);
+    expect(getPoRes.body.record.company).toBe(poCompany);
+    expect(getPoRes.body.record.remarks).toBe(poRemarks);
+    expect(
+      Buffer.from(getPoRes.body.record.company, 'utf8').equals(Buffer.from(poCompany, 'utf8'))
+    ).toBe(true);
+
+    const createHoRes = await request(thaiApp)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        requestDate: '2026-11-21',
+        category: 'จ้างเหมาบริการและซ่อมบำรุง',
+        itemCount: 1,
+        amount: 42000.0,
+        company: hoCompany,
+        remarks: hoRemarks,
+        type: 'HIRING',
+        force: true,
+      });
+    expect(createHoRes.status).toBe(201);
+    expect(createHoRes.body.officialNumber).toMatch(/^พด\.\s+\d+\/2570$/);
+
+    const getHoRes = await request(thaiApp)
+      .get(`/api/Procurement/procurements/${createHoRes.body.id}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(getHoRes.status).toBe(200);
+    expect(getHoRes.body.record.company).toBe(hoCompany);
+    expect(getHoRes.body.record.remarks).toBe(hoRemarks);
+
+    // UPDATE Thai fields and verify exact Unicode & UTF-8 byte round-trip via SELECT & Prepared Statement
+    const updatedPoRemarks = 'แก้ไขหมายเหตุ: ปรับปรุงจำนวนเวชภัณฑ์ที่เบิกจ่ายและตรวจรับพัสดุเรียบร้อยแล้ว ๑๐๐%';
+    const patchPoRes = await request(thaiApp)
+      .patch(`/api/Procurement/procurements/${createPoRes.body.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ remarks: updatedPoRemarks });
+    expect(patchPoRes.status).toBe(200);
+
+    const getPatchedPoRes = await request(thaiApp)
+      .get(`/api/Procurement/procurements/${createPoRes.body.id}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(getPatchedPoRes.status).toBe(200);
+    expect(getPatchedPoRes.body.record.remarks).toBe(updatedPoRemarks);
+
+    const dbReadBack = await dbQuery<{ company: string; remarks: string }>(
+      `SELECT company, remarks FROM procurements WHERE id = ?`,
+      [createPoRes.body.id]
+    );
+    expect(dbReadBack).toHaveLength(1);
+    expect(dbReadBack[0].company).toBe(poCompany);
+    expect(dbReadBack[0].remarks).toBe(updatedPoRemarks);
+    expect(
+      Buffer.from(dbReadBack[0].remarks, 'utf8').equals(
+        Buffer.from(updatedPoRemarks, 'utf8')
+      )
+    ).toBe(true);
+
+    // Prepared statement write + transactional read-back test
+    const txThaiCompany = 'บริษัท ทดสอบ Transaction ภาษาไทย จำกัด — สำนักงานใหญ่';
+    await withTransaction(async (tx) => {
+      await tx.execute(`UPDATE procurements SET company = ? WHERE id = ?`, [
+        txThaiCompany,
+        createHoRes.body.id,
+      ]);
+      const inTxRows = await tx.query<{ company: string }>(
+        `SELECT company FROM procurements WHERE id = ?`,
+        [createHoRes.body.id]
+      );
+      expect(inTxRows[0].company).toBe(txThaiCompany);
+    });
+
+    const afterTxRows = await dbQuery<{ company: string }>(
+      `SELECT company FROM procurements WHERE id = ?`,
+      [createHoRes.body.id]
+    );
+    expect(
+      Buffer.from(afterTxRows[0].company, 'utf8').equals(
+        Buffer.from(txThaiCompany, 'utf8')
+      )
+    ).toBe(true);
+
+    // Verify dbExecute + existing record unchanged after our writes
+    await dbExecute(`UPDATE procurements SET remarks = ? WHERE id = ?`, [
+      poRemarks,
+      createPoRes.body.id,
+    ]);
+    const existingSeedAfter = await dbQuery<{ company: string }>(
+      `SELECT company FROM procurements WHERE id = ?`,
+      ['proc_seed_1']
+    );
+    expect(existingSeedAfter[0].company).toBe(expectedExistingCompany);
+  });
+});
+
 
 

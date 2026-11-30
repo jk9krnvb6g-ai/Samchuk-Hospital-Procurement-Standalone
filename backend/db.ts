@@ -386,6 +386,221 @@ const legacyInMemorySequences = new Map<string, number>();
 const liveTableColumns = new Map<string, Set<string>>();
 const liveColumnTypes = new Map<string, Map<string, string>>();
 
+export const MYSQL_REQUIRED_CHARSET = 'utf8mb4';
+export const MYSQL_REQUIRED_COLLATION = 'utf8mb4_unicode_ci';
+export const MYSQL_SESSION_INIT_SQL = 'SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci';
+
+export interface MysqlSessionCharsetDiagnostics {
+  characterSetClient: string;
+  characterSetConnection: string;
+  characterSetResults: string;
+  collationConnection: string;
+  verified: boolean;
+}
+
+const verifiedMysqlPhysicalConnections = new WeakSet<object>();
+const mysqlSessionInitInFlight = new WeakMap<object, Promise<MysqlSessionCharsetDiagnostics>>();
+const mysqlLifecycleHookedConnections = new WeakSet<object>();
+
+function shouldDestroyMysqlConnectionOnError(err: any): boolean {
+  if (!err) return false;
+  if (err.fatal === true) return true;
+  const code = String(err.code || '');
+  const errno = Number(err.errno || 0);
+  return (
+    code === 'PROTOCOL_CONNECTION_LOST' ||
+    code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR' ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === 'ER_OPTION_PREVENTS_STATEMENT' ||
+    code === 'ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION' ||
+    code === 'ER_READ_ONLY_MODE' ||
+    code === 'ER_SERVER_SHUTDOWN' ||
+    errno === 1290 ||
+    errno === 1792 ||
+    errno === 1836 ||
+    errno === 1053
+  );
+}
+
+/**
+ * ตั้งค่าและตรวจสอบ Character Set / Collation ของ Physical Connection ทุกเส้นบน MySQL/MariaDB
+ * ให้เป็น `utf8mb4` / `utf8mb4_unicode_ci` อย่างสมบูรณ์ก่อนรันคำสั่งใดๆ
+ * เพื่อป้องกัน `init_connect = 'SET NAMES tis620'` ของ MariaDB ทำให้ข้อความภาษาไทยเพี้ยน
+ */
+export async function initializeMysqlConnectionSession(
+  conn: {
+    query: (sql: any, values?: any) => Promise<any>;
+    destroy?: () => any;
+    connection?: any;
+  }
+): Promise<MysqlSessionCharsetDiagnostics> {
+  if (!conn) {
+    throw new Error('[FAIL-CLOSED] Cannot initialize null MySQL connection.');
+  }
+  const physicalConn: any = conn.connection || conn;
+
+  if (verifiedMysqlPhysicalConnections.has(physicalConn)) {
+    return {
+      characterSetClient: MYSQL_REQUIRED_CHARSET,
+      characterSetConnection: MYSQL_REQUIRED_CHARSET,
+      characterSetResults: MYSQL_REQUIRED_CHARSET,
+      collationConnection: MYSQL_REQUIRED_COLLATION,
+      verified: true,
+    };
+  }
+
+  const existingInFlight = mysqlSessionInitInFlight.get(physicalConn);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const initPromise = (async (): Promise<MysqlSessionCharsetDiagnostics> => {
+    try {
+      await conn.query(MYSQL_SESSION_INIT_SQL);
+
+      const [rows] = await conn.query(
+        `SELECT
+           @@character_set_client AS character_set_client,
+           @@character_set_connection AS character_set_connection,
+           @@character_set_results AS character_set_results,
+           @@collation_connection AS collation_connection`
+      );
+      const row = Array.isArray(rows) ? rows[0] : rows;
+      const diagnostics: MysqlSessionCharsetDiagnostics = {
+        characterSetClient: String(row?.character_set_client || '').trim().toLowerCase(),
+        characterSetConnection: String(row?.character_set_connection || '').trim().toLowerCase(),
+        characterSetResults: String(row?.character_set_results || '').trim().toLowerCase(),
+        collationConnection: String(row?.collation_connection || '').trim().toLowerCase(),
+        verified: false,
+      };
+
+      if (
+        diagnostics.characterSetClient !== MYSQL_REQUIRED_CHARSET ||
+        diagnostics.characterSetConnection !== MYSQL_REQUIRED_CHARSET ||
+        diagnostics.characterSetResults !== MYSQL_REQUIRED_CHARSET ||
+        diagnostics.collationConnection !== MYSQL_REQUIRED_COLLATION
+      ) {
+        throw new Error(
+          `[FAIL-CLOSED] MySQL/MariaDB session charset verification failed after '${MYSQL_SESSION_INIT_SQL}': ` +
+            `character_set_client=${diagnostics.characterSetClient || 'unknown'}, ` +
+            `character_set_connection=${diagnostics.characterSetConnection || 'unknown'}, ` +
+            `character_set_results=${diagnostics.characterSetResults || 'unknown'}, ` +
+            `collation_connection=${diagnostics.collationConnection || 'unknown'}`
+        );
+      }
+
+      diagnostics.verified = true;
+
+      if (!mysqlLifecycleHookedConnections.has(physicalConn)) {
+        mysqlLifecycleHookedConnections.add(physicalConn);
+        if (typeof physicalConn.once === 'function') {
+          const invalidate = () => {
+            verifiedMysqlPhysicalConnections.delete(physicalConn);
+          };
+          physicalConn.once('end', invalidate);
+          physicalConn.once('error', invalidate);
+          physicalConn.once('close', invalidate);
+        }
+        if (typeof physicalConn.reset === 'function') {
+          const origReset = physicalConn.reset.bind(physicalConn);
+          physicalConn.reset = (...args: any[]) => {
+            verifiedMysqlPhysicalConnections.delete(physicalConn);
+            return origReset(...args);
+          };
+        }
+        if (typeof physicalConn.changeUser === 'function') {
+          const origChangeUser = physicalConn.changeUser.bind(physicalConn);
+          physicalConn.changeUser = (...args: any[]) => {
+            verifiedMysqlPhysicalConnections.delete(physicalConn);
+            return origChangeUser(...args);
+          };
+        }
+      }
+
+      verifiedMysqlPhysicalConnections.add(physicalConn);
+      return diagnostics;
+    } catch (err: any) {
+      verifiedMysqlPhysicalConnections.delete(physicalConn);
+      try {
+        if (typeof conn.destroy === 'function') {
+          conn.destroy();
+        } else if (typeof physicalConn.destroy === 'function') {
+          physicalConn.destroy();
+        }
+      } catch {
+        // ignore destroy error
+      }
+      throw err;
+    } finally {
+      mysqlSessionInitInFlight.delete(physicalConn);
+    }
+  })();
+
+  mysqlSessionInitInFlight.set(physicalConn, initPromise);
+  return initPromise;
+}
+
+/**
+ * ครอบ mysql2 PromisePool เพื่อให้ทุก getConnection(), query() และ execute()
+ * บังคับรัน `SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci` และตรวจสอบตัวแปร Session เสร็จสมบูรณ์
+ * ก่อนที่คำสั่ง SELECT / INSERT / UPDATE / Prepared Statement / Transaction ใดๆ จะทำงาน
+ */
+export function wrapMysqlPoolWithUtf8mb4(rawPool: mysql.Pool): mysql.Pool {
+  const acquireVerifiedConnection = async (): Promise<mysql.PoolConnection> => {
+    const conn = await rawPool.getConnection();
+    await initializeMysqlConnectionSession(conn);
+    return conn;
+  };
+
+  const runWithVerifiedConnection = async (
+    method: 'query' | 'execute',
+    sql: any,
+    values?: any
+  ): Promise<any> => {
+    const conn = await acquireVerifiedConnection();
+    let destroyed = false;
+    try {
+      return await (values !== undefined
+        ? (conn as any)[method](sql, values)
+        : (conn as any)[method](sql));
+    } catch (err: any) {
+      if (shouldDestroyMysqlConnectionOnError(err)) {
+        destroyed = true;
+        const physicalConn: any = (conn as any)?.connection || conn;
+        verifiedMysqlPhysicalConnections.delete(physicalConn);
+        try {
+          conn.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
+    } finally {
+      if (!destroyed) {
+        conn.release();
+      }
+    }
+  };
+
+  return new Proxy(rawPool, {
+    get(target, prop, receiver) {
+      if (prop === 'getConnection') {
+        return acquireVerifiedConnection;
+      }
+      if (prop === 'query') {
+        return (sql: any, values?: any) => runWithVerifiedConnection('query', sql, values);
+      }
+      if (prop === 'execute') {
+        return (sql: any, values?: any) => runWithVerifiedConnection('execute', sql, values);
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 let sqliteDb: BetterSqlite3.Database | null = null;
 let mysqlPool: mysql.Pool | null = null;
 let activeEngine: 'mysql' | 'sqlite' = 'sqlite';
@@ -623,6 +838,32 @@ export async function validateDatabaseCompatibility(): Promise<DatabaseCompatibi
       : 'sqlite_local_db';
 
   if (activeEngine === 'mysql' && mysqlPool) {
+    const [sessionRows] = await mysqlPool.query<mysql.RowDataPacket[]>(
+      `SELECT
+         @@character_set_client AS character_set_client,
+         @@character_set_connection AS character_set_connection,
+         @@character_set_results AS character_set_results,
+         @@collation_connection AS collation_connection`
+    );
+    const sess = sessionRows[0];
+    const sessClient = String(sess?.character_set_client || '').trim().toLowerCase();
+    const sessConn = String(sess?.character_set_connection || '').trim().toLowerCase();
+    const sessResults = String(sess?.character_set_results || '').trim().toLowerCase();
+    const sessCollation = String(sess?.collation_connection || '').trim().toLowerCase();
+    if (
+      sessClient !== MYSQL_REQUIRED_CHARSET ||
+      sessConn !== MYSQL_REQUIRED_CHARSET ||
+      sessResults !== MYSQL_REQUIRED_CHARSET ||
+      sessCollation !== MYSQL_REQUIRED_COLLATION
+    ) {
+      const msg =
+        `MySQL/MariaDB session charset mismatch: client=${sessClient || 'unknown'}, ` +
+        `connection=${sessConn || 'unknown'}, results=${sessResults || 'unknown'}, ` +
+        `collation=${sessCollation || 'unknown'} (expected ${MYSQL_REQUIRED_CHARSET}/${MYSQL_REQUIRED_COLLATION}).`;
+      charsetIssues.push(msg);
+      criticalBlockers.push(msg);
+    }
+
     const [tableRows] = await mysqlPool.query<mysql.RowDataPacket[]>(
       `SELECT TABLE_NAME, ENGINE, TABLE_COLLATION
        FROM INFORMATION_SCHEMA.TABLES
@@ -1063,8 +1304,9 @@ export async function connectDatabaseOnly(customSqlitePath?: string): Promise<'m
       dbInitialized = true;
       return 'mysql';
     }
+    let createdPool: mysql.Pool | null = null;
     try {
-      const pool = mysql.createPool({
+      const rawPool = mysql.createPool({
         host: process.env.PROCUREMENT_DB_HOST,
         port: Number(process.env.PROCUREMENT_DB_PORT || 3306),
         user: process.env.PROCUREMENT_DB_USER || 'root',
@@ -1080,14 +1322,22 @@ export async function connectDatabaseOnly(customSqlitePath?: string): Promise<'m
         supportBigNumbers: true,
         bigNumberStrings: false,
       });
-      const conn = await pool.getConnection();
+      createdPool = wrapMysqlPoolWithUtf8mb4(rawPool);
+      const conn = await createdPool.getConnection();
       conn.release();
-      mysqlPool = pool;
+      mysqlPool = createdPool;
       activeEngine = 'mysql';
       dbInitialized = true;
       return 'mysql';
     } catch (err: any) {
       dbInitialized = false;
+      if (createdPool) {
+        try {
+          await createdPool.end();
+        } catch {
+          // ignore
+        }
+      }
       if (mysqlPool) {
         try {
           await mysqlPool.end();
@@ -1353,6 +1603,7 @@ export async function withTransaction<T>(
         const attemptStartMs = Date.now();
         const conn = await mysqlPool!.getConnection();
         let connStatus = 'acquired';
+        let destroyConnOnExit = false;
         try {
           await conn.beginTransaction();
           connStatus = 'in_transaction';
@@ -1381,11 +1632,15 @@ export async function withTransaction<T>(
           }
           return result;
         } catch (err: any) {
+          if (shouldDestroyMysqlConnectionOnError(err)) {
+            destroyConnOnExit = true;
+          }
           try {
             await conn.rollback();
             connStatus = 'rolled_back';
           } catch {
             connStatus = 'rollback_failed';
+            destroyConnOnExit = true;
           }
           const isTransient = isTransientLockError(err);
           if (attempt < maxAttempts && isTransient) {
@@ -1420,7 +1675,17 @@ export async function withTransaction<T>(
           }
           throw err;
         } finally {
-          conn.release();
+          if (destroyConnOnExit) {
+            const physicalConn: any = (conn as any)?.connection || conn;
+            verifiedMysqlPhysicalConnections.delete(physicalConn);
+            try {
+              conn.destroy();
+            } catch {
+              // ignore
+            }
+          } else {
+            conn.release();
+          }
         }
       }
       throw new Error('MySQL transaction retry limit exceeded');
