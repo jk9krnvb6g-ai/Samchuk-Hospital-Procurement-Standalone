@@ -1933,7 +1933,7 @@ describe('Part 5: Built-in System Update & Background Service Suite (SAM-DEV V1.
           completedAt: new Date().toISOString(),
           details: 'Staging Build Failed — ระบบเดิมและฐานข้อมูลไม่ได้รับผลกระทบ',
         });
-        const lockPath = path.join(tmpStateDir, 'update-lock.json');
+        const lockPath = path.join(tmpStateDir, 'update-queue', 'update-lock.json');
         if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
       });
 
@@ -2020,7 +2020,7 @@ describe('Part 5: Built-in System Update & Background Service Suite (SAM-DEV V1.
       expect(secondConcurrent.body.code).toBe('UPDATE_ALREADY_IN_PROGRESS');
 
       // Clear lock and complete the job to test Update Success & Health Check Rollback
-      const lockPath = path.join(tmpStateDir, 'update-lock.json');
+      const lockPath = path.join(tmpStateDir, 'update-queue', 'update-lock.json');
       if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
       writeUpdateJobStatus({
         ...firstConcurrent.body.jobStatus,
@@ -2083,7 +2083,21 @@ describe('Part 5: Built-in System Update & Background Service Suite (SAM-DEV V1.
       expect(successUpdateRes.body.jobStatus.stageLabel).toBe('อัปเดตสำเร็จ');
       expect(successUpdateRes.body.jobStatus.healthVerified).toBe(true);
 
-      // 17. Simulate Health Check Failure -> Automatic Application Rollback (ROLLED_BACK) without touching Database
+      // 17a. Strict Rollback Target Policy: Reject rollback to release with isRollbackTarget: false (HTTP 403)
+      const disallowedRollbackRes = await request(updateApp)
+        .post('/api/Procurement/system/rollback')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'ROLLBACK',
+          requestId: 'req_rollback_disallowed_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(disallowedRollbackRes.status).toBe(403);
+      expect(disallowedRollbackRes.body.code).toBe('ROLLBACK_TARGET_NOT_ALLOWED');
+
+      // 17b. Simulate Health Check Failure -> Automatic Application Rollback (ROLLED_BACK) without touching Database
       setCustomIndependentUpdaterExecutor(async (req, rel) => {
         writeUpdateJobStatus({
           requestId: req.requestId,
@@ -2139,6 +2153,26 @@ describe('Part 5: Built-in System Update & Background Service Suite (SAM-DEV V1.
       expect(rollbackRes.body.jobStatus.stageLabel).toBe('Rollback สำเร็จ');
       expect(rollbackRes.body.jobStatus.rollbackPerformed).toBe(true);
 
+      // 17c. Verify OS-level exclusive atomic lock ('wx' / EEXIST) blocks parallel enqueue race
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ requestId: 'req_external_lock', lockedAt: Date.now() }),
+        'utf8'
+      );
+      const atomicLockRaceRes = await request(updateApp)
+        .post('/api/Procurement/system/update')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          releaseId: 'v2.1.0',
+          operation: 'UPDATE',
+          requestId: 'req_race_attempt_01',
+          adminPassword: 'Samchuk@2570',
+          confirmDowntime: true,
+        });
+      expect(atomicLockRaceRes.status).toBe(409);
+      expect(atomicLockRaceRes.body.code).toBe('UPDATE_ALREADY_IN_PROGRESS');
+      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+
       // 18. Verify Update History & System Logs endpoints
       const historyRes = await request(updateApp)
         .get('/api/Procurement/system/history')
@@ -2153,7 +2187,7 @@ describe('Part 5: Built-in System Update & Background Service Suite (SAM-DEV V1.
       expect(Array.isArray(logsRes.body.applicationLogs)).toBe(true);
       expect(Array.isArray(logsRes.body.securityLogs)).toBe(true);
 
-      // 19. Verify Standard SAM-DEV V1.2 Entry-Point Scripts & Pinned WinSW Runtime Configuration
+      // 19. Verify Standard SAM-DEV V1.2 Entry-Point Scripts, Targeted Updater Hardening & Pinned WinSW Runtime
       const standardScripts = [
         'Install.ps1',
         'Update.ps1',
@@ -2162,6 +2196,7 @@ describe('Part 5: Built-in System Update & Background Service Suite (SAM-DEV V1.
         'Uninstall.ps1',
         'scripts/invoke-independent-updater.ps1',
         'scripts/register-updater-task.ps1',
+        'scripts/stage-release.ps1',
       ];
       for (const scriptRel of standardScripts) {
         const fullScriptPath = path.resolve(process.cwd(), scriptRel);
@@ -2171,6 +2206,64 @@ describe('Part 5: Built-in System Update & Background Service Suite (SAM-DEV V1.
         expect(scriptText).not.toMatch(/DROP\s+DATABASE/i);
         expect(scriptText).not.toMatch(/git\s+reset\s+--hard/i);
       }
+
+      const updaterPs1 = fs.readFileSync(
+        path.resolve(process.cwd(), 'scripts/invoke-independent-updater.ps1'),
+        'utf8'
+      );
+      expect(updaterPs1).toContain('Get-FileHash');
+      expect(updaterPs1).toContain('FileMode]::CreateNew');
+      expect(updaterPs1).toContain('Replay detected');
+      expect(updaterPs1).toContain('isRollbackTarget');
+      expect(updaterPs1).toContain('Verify-LiveHealthAndCommit');
+      expect(updaterPs1).toContain('/api/Procurement/health/ready');
+      expect(updaterPs1).toContain('/api/Procurement/health/version');
+      expect(updaterPs1).toContain('-ActivateStagedOnly');
+      expect(updaterPs1).toContain('-TargetCommit');
+      expect(updaterPs1).not.toMatch(/Start-Sleep\s+-Seconds\s+1/);
+      expect(updaterPs1).not.toMatch(/&\s+npm\b/);
+
+      const registerTaskPs1 = fs.readFileSync(
+        path.resolve(process.cwd(), 'scripts/register-updater-task.ps1'),
+        'utf8'
+      );
+      expect(registerTaskPs1).toContain('$InstallRoot\\Updater');
+      expect(registerTaskPs1).toContain('ProcurementStandaloneBuilder');
+      expect(registerTaskPs1).toContain('icacls.exe');
+      expect(registerTaskPs1).toContain('/Query /TN $TaskName /XML');
+
+      const stageReleasePs1 = fs.readFileSync(
+        path.resolve(process.cwd(), 'scripts/stage-release.ps1'),
+        'utf8'
+      );
+      expect(stageReleasePs1).toContain('IsSystem');
+      expect(stageReleasePs1).toContain('npm ci --ignore-scripts');
+      expect(stageReleasePs1).toContain('release_manifest.sha256');
+      expect(stageReleasePs1).toContain('Update-RealStageStatus');
+
+      const deployPs1Text = fs.readFileSync(
+        path.resolve(process.cwd(), 'deployment/Deploy_Procurement.ps1'),
+        'utf8'
+      );
+      expect(deployPs1Text).toContain('$ActivateStagedOnly');
+      expect(deployPs1Text).toContain('$StagedReleaseDir');
+      expect(deployPs1Text).toContain('Write-DeployStatusStage');
+      expect(deployPs1Text).toContain('npm ci --ignore-scripts');
+      expect(deployPs1Text).not.toMatch(/Copy-Item[^\n]*\$appDir\\\.env/);
+
+      const installServicePs1Text = fs.readFileSync(
+        path.resolve(process.cwd(), 'scripts/install-windows-service.ps1'),
+        'utf8'
+      );
+      expect(installServicePs1Text).toContain('PROCUREMENT_ENV_FILE');
+      expect(installServicePs1Text).not.toMatch(/Copy-Item[^\n]*\$envPath/);
+
+      const restorePs1Text = fs.readFileSync(
+        path.resolve(process.cwd(), 'Restore.ps1'),
+        'utf8'
+      );
+      expect(restorePs1Text).toContain('PROCUREMENT_ENV_FILE');
+      expect(restorePs1Text).not.toMatch(/Copy-Item[^\n]*\$appDir\\\.env/);
 
       const winSwXml = fs.readFileSync(
         path.resolve(process.cwd(), 'service', 'ProcurementStandalone.xml'),

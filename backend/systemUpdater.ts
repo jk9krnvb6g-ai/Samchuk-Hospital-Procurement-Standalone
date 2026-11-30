@@ -210,7 +210,11 @@ export function getUpdateHistoryFilePath(): string {
 }
 
 export function getUpdateLockFilePath(): string {
-  return path.join(ensureSystemStateDir(), 'update-lock.json');
+  return path.join(ensureSystemStateDir(), 'update-queue', 'update-lock.json');
+}
+
+export function getUpdaterProcessLockFilePath(): string {
+  return path.join(ensureSystemStateDir(), 'updater.lock');
 }
 
 export function getUpdateQueueRequestFilePath(): string {
@@ -460,70 +464,72 @@ export function verifyReleaseIntegrity(
  */
 export function readUpdateJobStatus(): SystemUpdateJobStatus {
   const filePath = getUpdateStatusFilePath();
-  if (!fs.existsSync(filePath)) {
-    return {
-      requestId: null,
-      operation: null,
-      releaseId: null,
-      targetVersion: null,
-      targetCommit: null,
-      previousVersion: null,
-      previousCommit: null,
-      stage: 'IDLE',
-      stageLabel: UPDATE_STAGE_THAI_LABELS.IDLE,
-      startedAt: null,
-      updatedAt: new Date().toISOString(),
-      completedAt: null,
-      healthVerified: false,
-      rollbackPerformed: false,
-      errorMessage: null,
-      requestedBy: null,
-    };
+  const pendingPath = path.join(
+    getSystemStateDir(),
+    'update-queue',
+    'pending-status.json'
+  );
+
+  const parseStatusFile = (fp: string): SystemUpdateJobStatus | null => {
+    if (!fs.existsSync(fp)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      const stage: UpdateStage =
+        parsed?.stage && UPDATE_STAGE_THAI_LABELS[parsed.stage as UpdateStage]
+          ? (parsed.stage as UpdateStage)
+          : 'IDLE';
+      return {
+        requestId: parsed.requestId ?? null,
+        operation: parsed.operation ?? null,
+        releaseId: parsed.releaseId ?? null,
+        targetVersion: parsed.targetVersion ?? null,
+        targetCommit: parsed.targetCommit ?? null,
+        previousVersion: parsed.previousVersion ?? null,
+        previousCommit: parsed.previousCommit ?? null,
+        stage,
+        stageLabel: parsed.stageLabel || UPDATE_STAGE_THAI_LABELS[stage],
+        startedAt: parsed.startedAt ?? null,
+        updatedAt: parsed.updatedAt || new Date().toISOString(),
+        completedAt: parsed.completedAt ?? null,
+        healthVerified: Boolean(parsed.healthVerified),
+        rollbackPerformed: Boolean(parsed.rollbackPerformed),
+        errorMessage: parsed.errorMessage ?? null,
+        requestedBy: parsed.requestedBy ?? null,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const mainStatus = parseStatusFile(filePath);
+  const pendingStatus = parseStatusFile(pendingPath);
+
+  if (mainStatus && pendingStatus) {
+    const mainTs = Date.parse(mainStatus.updatedAt || '') || 0;
+    const pendingTs = Date.parse(pendingStatus.updatedAt || '') || 0;
+    return pendingTs > mainTs ? pendingStatus : mainStatus;
   }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    const stage: UpdateStage =
-      parsed?.stage && UPDATE_STAGE_THAI_LABELS[parsed.stage as UpdateStage]
-        ? (parsed.stage as UpdateStage)
-        : 'IDLE';
-    return {
-      requestId: parsed.requestId ?? null,
-      operation: parsed.operation ?? null,
-      releaseId: parsed.releaseId ?? null,
-      targetVersion: parsed.targetVersion ?? null,
-      targetCommit: parsed.targetCommit ?? null,
-      previousVersion: parsed.previousVersion ?? null,
-      previousCommit: parsed.previousCommit ?? null,
-      stage,
-      stageLabel: parsed.stageLabel || UPDATE_STAGE_THAI_LABELS[stage],
-      startedAt: parsed.startedAt ?? null,
-      updatedAt: parsed.updatedAt || new Date().toISOString(),
-      completedAt: parsed.completedAt ?? null,
-      healthVerified: Boolean(parsed.healthVerified),
-      rollbackPerformed: Boolean(parsed.rollbackPerformed),
-      errorMessage: parsed.errorMessage ?? null,
-      requestedBy: parsed.requestedBy ?? null,
-    };
-  } catch {
-    return {
-      requestId: null,
-      operation: null,
-      releaseId: null,
-      targetVersion: null,
-      targetCommit: null,
-      previousVersion: null,
-      previousCommit: null,
-      stage: 'IDLE',
-      stageLabel: UPDATE_STAGE_THAI_LABELS.IDLE,
-      startedAt: null,
-      updatedAt: new Date().toISOString(),
-      completedAt: null,
-      healthVerified: false,
-      rollbackPerformed: false,
-      errorMessage: null,
-      requestedBy: null,
-    };
-  }
+  if (mainStatus) return mainStatus;
+  if (pendingStatus) return pendingStatus;
+
+  return {
+    requestId: null,
+    operation: null,
+    releaseId: null,
+    targetVersion: null,
+    targetCommit: null,
+    previousVersion: null,
+    previousCommit: null,
+    stage: 'IDLE',
+    stageLabel: UPDATE_STAGE_THAI_LABELS.IDLE,
+    startedAt: null,
+    updatedAt: new Date().toISOString(),
+    completedAt: null,
+    healthVerified: false,
+    rollbackPerformed: false,
+    errorMessage: null,
+    requestedBy: null,
+  };
 }
 
 /**
@@ -584,17 +590,19 @@ export function isUpdateJobCurrentlyRunning(): boolean {
   if (activeStages.includes(status.stage)) {
     return true;
   }
-  const lockPath = getUpdateLockFilePath();
-  if (fs.existsSync(lockPath)) {
-    try {
-      const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      const lockedAt = Number(lock?.lockedAt || 0);
-      // Lock expires automatically if older than 30 minutes (stale crash guard)
-      if (Date.now() - lockedAt < 30 * 60 * 1000) {
+  for (const lp of [getUpdateLockFilePath(), getUpdaterProcessLockFilePath()]) {
+    if (fs.existsSync(lp)) {
+      try {
+        const lock = JSON.parse(fs.readFileSync(lp, 'utf8'));
+        const lockedAt = Number(lock?.lockedAt || 0);
+        // Lock expires automatically if older than 30 minutes (stale crash guard)
+        if (Date.now() - lockedAt < 30 * 60 * 1000) {
+          return true;
+        }
+      } catch {
+        // Active non-JSON or partially-written atomic lock -> treat as locked
         return true;
       }
-    } catch {
-      // ignore stale lock
     }
   }
   return false;
@@ -856,28 +864,53 @@ export async function enqueueAndTriggerIndependentUpdate(
 ): Promise<SystemUpdateJobStatus> {
   const identity = getCurrentReleaseIdentity();
 
-  // 1. Acquire atomic lock outside Application Release directory
+  // 1. Acquire atomic exclusive lock outside Application Release directory ('wx' = O_CREAT | O_EXCL)
   const lockPath = getUpdateLockFilePath();
-  fs.writeFileSync(
-    lockPath,
-    JSON.stringify(
-      {
-        requestId: req.requestId,
-        operation: req.operation,
-        releaseId: req.releaseId,
-        lockedAt: Date.now(),
-      },
-      null,
-      2
-    ),
-    'utf8'
-  );
+  if (fs.existsSync(lockPath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (Date.now() - Number(existing?.lockedAt || 0) >= 30 * 60 * 1000) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      // keep existing lock if unreadable
+    }
+  }
 
-  // 2. Write bounded request file to external queue
+  try {
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify(
+        {
+          requestId: req.requestId,
+          operation: req.operation,
+          releaseId: req.releaseId,
+          lockedAt: Date.now(),
+        },
+        null,
+        2
+      ),
+      { encoding: 'utf8', flag: 'wx' }
+    );
+  } catch (err: any) {
+    if (err?.code === 'EEXIST') {
+      throw new Error(
+        'มีงานอัปเดตระบบกำลังทำงานอยู่แล้ว (Atomic Lock Active)'
+      );
+    }
+    throw err;
+  }
+
+  // 2. Write bounded request file atomically to external update-queue
   const queueFile = getUpdateQueueRequestFilePath();
-  fs.writeFileSync(queueFile, JSON.stringify(req, null, 2), 'utf8');
+  try {
+    fs.writeFileSync(queueFile, JSON.stringify(req, null, 2), 'utf8');
+  } catch (err) {
+    if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+    throw err;
+  }
 
-  // 3. Initialize active status file
+  // 3. Initialize active status file (fallback to update-queue if Config\ is read-only to LocalService)
   const initialStatus: SystemUpdateJobStatus = {
     requestId: req.requestId,
     operation: req.operation,
@@ -896,7 +929,20 @@ export async function enqueueAndTriggerIndependentUpdate(
     errorMessage: null,
     requestedBy: req.requestedBy,
   };
-  writeUpdateJobStatus(initialStatus);
+  try {
+    writeUpdateJobStatus(initialStatus);
+  } catch {
+    const queueStatusPath = path.join(
+      ensureSystemStateDir(),
+      'update-queue',
+      'pending-status.json'
+    );
+    fs.writeFileSync(
+      queueStatusPath,
+      JSON.stringify(initialStatus, null, 2),
+      'utf8'
+    );
+  }
 
   // 4. Trigger Independent Background Updater
   if (customUpdaterExecutor) {
@@ -915,8 +961,7 @@ export async function enqueueAndTriggerIndependentUpdate(
         timeout: 5000,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-    } catch (err: any) {
-      // Release lock if task could not be triggered
+    } catch {
       if (fs.existsSync(lockPath)) {
         fs.unlinkSync(lockPath);
       }
@@ -928,24 +973,28 @@ export async function enqueueAndTriggerIndependentUpdate(
         errorMessage:
           'ไม่สามารถเรียกทำงาน Independent Updater Scheduled Task ได้ กรุณาตรวจสอบว่าติดตั้ง Task "ProcurementStandaloneUpdater" แล้ว หรือรัน Update.ps1 ด้วยสิทธิ์ผู้ดูแลระบบ',
       };
-      writeUpdateJobStatus(failedStatus);
-      appendUpdateHistory({
-        requestId: req.requestId,
-        operation: req.operation,
-        releaseId: req.releaseId,
-        fromVersion: identity.version,
-        fromCommit: identity.commitSha,
-        toVersion: approvedRelease.version,
-        toCommit: approvedRelease.commitSha,
-        status: 'FAILED',
-        stageLabel: UPDATE_STAGE_THAI_LABELS.FAILED,
-        healthVerified: false,
-        rollbackPerformed: false,
-        requestedBy: req.requestedBy,
-        startedAt: initialStatus.startedAt!,
-        completedAt: failedStatus.completedAt!,
-        details: failedStatus.errorMessage!,
-      });
+      try {
+        writeUpdateJobStatus(failedStatus);
+        appendUpdateHistory({
+          requestId: req.requestId,
+          operation: req.operation,
+          releaseId: req.releaseId,
+          fromVersion: identity.version,
+          fromCommit: identity.commitSha,
+          toVersion: approvedRelease.version,
+          toCommit: approvedRelease.commitSha,
+          status: 'FAILED',
+          stageLabel: UPDATE_STAGE_THAI_LABELS.FAILED,
+          healthVerified: false,
+          rollbackPerformed: false,
+          requestedBy: req.requestedBy,
+          startedAt: initialStatus.startedAt!,
+          completedAt: failedStatus.completedAt!,
+          details: failedStatus.errorMessage!,
+        });
+      } catch {
+        // Config dir may be read-only to LocalService
+      }
       throw new Error(failedStatus.errorMessage!);
     }
   }

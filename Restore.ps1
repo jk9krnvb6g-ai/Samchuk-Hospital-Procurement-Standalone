@@ -96,10 +96,14 @@ if ($RestoreConfig -and (Test-Path "$BackupDirectory\Config\.env.production")) {
     Write-Host "Restored .env.production from backup as explicitly requested (-RestoreConfig)." -ForegroundColor Yellow
 }
 
-$activeEnv = if (Test-Path "$configDir\.env.production") { "$configDir\.env.production" } else { "$configDir\.env" }
-if (Test-Path $activeEnv) {
-    Copy-Item -Path $activeEnv -Destination "$appDir\.env" -Force
+if (Test-Path "$appDir\.env") {
+    Remove-Item -Path "$appDir\.env" -Force -ErrorAction SilentlyContinue
 }
+$activeEnv = if (Test-Path "$configDir\.env.production") { "$configDir\.env.production" } else { "$configDir\.env" }
+if (-not (Test-Path $activeEnv)) {
+    throw "[FAIL-CLOSED] Missing production configuration file at $configDir\.env.production (or $configDir\.env)."
+}
+Write-Host "Verified Production Environment File (used directly via PROCUREMENT_ENV_FILE): $activeEnv" -ForegroundColor Green
 
 & "$PSScriptRoot\scripts\start-service.ps1" -ServiceName $ServiceName -InstallRoot $InstallRoot -Port $Port
 Assert-NativeExitCode "start-service.ps1"

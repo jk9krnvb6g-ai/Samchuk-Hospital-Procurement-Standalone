@@ -416,7 +416,7 @@ export const SystemManagementView: React.FC = () => {
 
   const rollbackCandidates = (statusData?.approvedReleases || []).filter(
     (a) =>
-      a.isRollbackTarget ||
+      a.isRollbackTarget === true &&
       a.commitSha.toLowerCase() !==
         (statusData?.currentCommit || '').toLowerCase()
   );

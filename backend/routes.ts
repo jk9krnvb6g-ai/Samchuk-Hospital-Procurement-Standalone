@@ -5222,6 +5222,21 @@ router.post(
       return;
     }
 
+    if (approvedEntry.isRollbackTarget !== true) {
+      await writeAuditLog({
+        userId: req.user!.id,
+        userName: req.user!.name,
+        action: 'SECURITY_ALERT',
+        details: `ปฏิเสธคำขอย้อนกลับเวอร์ชันไปยัง ${releaseId} เนื่องจากไม่ได้กำหนดสิทธิ์ isRollbackTarget=true ใน approved-releases.json`,
+      });
+      res.status(403).json({
+        success: false,
+        code: 'ROLLBACK_TARGET_NOT_ALLOWED',
+        message: `เวอร์ชัน "${releaseId}" ไม่ได้ถูกกำหนดให้เป็นเป้าหมายการย้อนกลับที่ได้รับอนุมัติ (isRollbackTarget=true)`,
+      });
+      return;
+    }
+
     const integrity = verifyReleaseIntegrity(approvedEntry);
     if (!integrity.valid) {
       res.status(400).json({

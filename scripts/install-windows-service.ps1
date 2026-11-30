@@ -132,16 +132,15 @@ foreach ($rwDir in @("$InstallRoot\Logs", $BackupRoot, "$InstallRoot\Config\upda
 }
 Write-Host "Verified NTFS permissions for App, Runtime, Config, UpdateQueue, Certs, Logs, and Backups." -ForegroundColor Green
 
-# 6. Verify Production .env and HTTPS Certificates
-$envPath = "$InstallRoot\App\.env"
-if (-not (Test-Path $envPath)) {
-    $configEnv = if (Test-Path "$InstallRoot\Config\.env.production") { "$InstallRoot\Config\.env.production" } else { "$InstallRoot\Config\.env" }
-    if (Test-Path $configEnv) {
-        Copy-Item -Path $configEnv -Destination $envPath -Force
-    } else {
-        throw "[FAIL-CLOSED] Missing production .env file at $envPath (or $configEnv)."
-    }
+# 6. Verify Production Config\.env.production and HTTPS Certificates (Service reads directly via PROCUREMENT_ENV_FILE)
+$prodEnvPath = if (Test-Path "$InstallRoot\Config\.env.production") { "$InstallRoot\Config\.env.production" } else { "$InstallRoot\Config\.env" }
+if (-not (Test-Path $prodEnvPath)) {
+    throw "[FAIL-CLOSED] Missing production configuration file at $InstallRoot\Config\.env.production (or $InstallRoot\Config\.env)."
 }
+if (Test-Path "$InstallRoot\App\.env") {
+    Remove-Item -Path "$InstallRoot\App\.env" -Force -ErrorAction SilentlyContinue
+}
+Write-Host "Verified Production Environment File (referenced directly via PROCUREMENT_ENV_FILE): $prodEnvPath" -ForegroundColor Green
 
 $certPath = if (Test-Path "$InstallRoot\Certs\procurement.crt") { "$InstallRoot\Certs\procurement.crt" } else { "$InstallRoot\Certs\server.crt" }
 $keyPath  = if (Test-Path "$InstallRoot\Certs\procurement.key") { "$InstallRoot\Certs\procurement.key" } else { "$InstallRoot\Certs\server.key" }
