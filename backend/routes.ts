@@ -1872,7 +1872,7 @@ router.post(
       deliveryNoteNo,
     } = body;
 
-    if (!requestDate || !category || !type) {
+    if (!requestDate || !String(category || '').trim() || !type) {
       res.status(400).json({
         success: false,
         message: 'กรุณาระบุวันที่คำขอ หมวดพัสดุ และประเภททะเบียนให้ครบถ้วน',
@@ -2209,6 +2209,14 @@ router.patch(
           }
           nextAmount = Number(parsed.toFixed(2));
         }
+      }
+
+      if (body.category !== undefined && !String(body.category || '').trim()) {
+        res.status(400).json({
+          success: false,
+          message: 'กรุณาระบุหมวดพัสดุ',
+        });
+        return;
       }
 
       const currentReqDate = normalizeDbDate(current.request_date);

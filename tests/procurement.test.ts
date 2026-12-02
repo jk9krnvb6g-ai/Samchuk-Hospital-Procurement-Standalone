@@ -69,6 +69,7 @@ import {
   UPDATE_STAGE_THAI_LABELS,
   writeUpdateJobStatus,
 } from '../backend/systemUpdater';
+import { buildProcurementCategoryOptions } from '../src/components/ProcurementRegistryView';
 
 describe('Part 1: Numbering Engine, Thai Numerals & Fiscal Year Boundary (P0-04 / Cases 11-14, 16-17, 26-27)', () => {
   it('[Case 27 / P0-04] converts and parses between Arabic and Thai numerals accurately', () => {
@@ -2694,6 +2695,203 @@ describe('Part 6: Thai Character Encoding & MariaDB init_connect tis620 Override
     expect(existingSeedAfter[0].company).toBe(expectedExistingCompany);
   });
 });
+
+describe('Part 7: Procurement Category Dropdown & Categories API Verification (BUG FIX 05)', () => {
+  it('replaces input/datalist with a standard select dropdown, empty placeholder default, historical category preservation, and clear empty-list Thai message', () => {
+    const viewSource = fs.readFileSync(
+      path.join(process.cwd(), 'src', 'components', 'ProcurementRegistryView.tsx'),
+      'utf8'
+    );
+
+    // Must use a standard <select> with visible dropdown arrow and no datalist
+    expect(viewSource).not.toContain('<datalist');
+    expect(viewSource).not.toContain('list="procurement-category-list"');
+    expect(viewSource).toContain('<select');
+    expect(viewSource).toContain('id="procurement-category-select"');
+    expect(viewSource).toContain('appearance-auto');
+    expect(viewSource).toContain('<option value="">-- เลือกหมวดพัสดุ --</option>');
+
+    // openCreateModal must default to empty category without hardcoded category names
+    const createModalMatch = viewSource.match(
+      /const openCreateModal = \(\) => \{[\s\S]*?setIsFormOpen\(true\);/
+    );
+    expect(createModalMatch).not.toBeNull();
+    expect(createModalMatch![0]).toContain("category: '',");
+    expect(createModalMatch![0]).not.toContain('defaultCat');
+    expect(createModalMatch![0]).not.toContain('วัสดุสำนักงาน');
+
+    // Empty category list must display a clear Thai message
+    expect(viewSource).toContain(
+      'ไม่พบข้อมูลหมวดพัสดุที่เปิดใช้งานในระบบ กรุณาติดต่อผู้ดูแลระบบเพื่อเพิ่มหรือเปิดใช้งานหมวดพัสดุ'
+    );
+
+    // Dynamic options: returns all active categories across departments without filtering by user dept
+    const sampleCategories = [
+      { id: 'cat_1', name: 'ยาและเวชภัณฑ์มิใช่ยา', departmentId: 'dept_5', isActive: true },
+      { id: 'cat_2', name: 'วัสดุการแพทย์', departmentId: 'dept_3', isActive: true },
+      { id: 'cat_3', name: 'ครุภัณฑ์', departmentId: 'dept_1', isActive: true },
+      { id: 'cat_4', name: 'หมวดปิดใช้งานเก่า', departmentId: 'dept_1', isActive: false },
+    ];
+
+    const createResult = buildProcurementCategoryOptions(sampleCategories, null);
+    expect(createResult.hasActiveCategories).toBe(true);
+    expect(createResult.options.map((o) => o.value)).toEqual([
+      'ยาและเวชภัณฑ์มิใช่ยา',
+      'วัสดุการแพทย์',
+      'ครุภัณฑ์',
+    ]);
+    expect(createResult.options.every((o) => !o.isHistorical)).toBe(true);
+
+    // Editing a record with a known inactive category preserves it with exact value string
+    const editInactiveResult = buildProcurementCategoryOptions(
+      sampleCategories,
+      'หมวดปิดใช้งานเก่า'
+    );
+    expect(editInactiveResult.hasActiveCategories).toBe(true);
+    expect(editInactiveResult.options[0]).toMatchObject({
+      value: 'หมวดปิดใช้งานเก่า',
+      label: 'หมวดปิดใช้งานเก่า (ปิดใช้งานแล้ว)',
+      isHistorical: true,
+    });
+
+    // Editing a legacy record with a historical category not in master table preserves it
+    const editLegacyResult = buildProcurementCategoryOptions(
+      sampleCategories,
+      'ครุภัณฑ์เฉพาะทางเดิม (2565)'
+    );
+    expect(editLegacyResult.options[0]).toMatchObject({
+      value: 'ครุภัณฑ์เฉพาะทางเดิม (2565)',
+      label: 'ครุภัณฑ์เฉพาะทางเดิม (2565) (หมวดเดิม)',
+      isHistorical: true,
+    });
+
+    // Empty active category list returns hasActiveCategories: false
+    const emptyResult = buildProcurementCategoryOptions(
+      [{ id: 'cat_x', name: 'ปิดใช้งานทั้งหมด', departmentId: 'dept_1', isActive: false }],
+      ''
+    );
+    expect(emptyResult.hasActiveCategories).toBe(false);
+    expect(emptyResult.options).toHaveLength(0);
+  });
+
+  it('verifies GET /categories returns all active Thai categories and enforces required category selection for PO and HO create/edit in isolated DB', async () => {
+    await resetTestDatabase(':memory:');
+    const app = await createApp({ skipVite: true });
+
+    const adminLogin = await request(app)
+      .post('/api/Procurement/auth/login')
+      .send({ username: 'admin', password: process.env.INITIAL_ADMIN_PASSWORD || 'Samchuk@2570' });
+    expect(adminLogin.status).toBe(200);
+    const adminToken = adminLogin.body.token;
+
+    const userLogin = await request(app)
+      .post('/api/Procurement/auth/login')
+      .send({ username: 'officer', password: 'Officer@2570' });
+    expect(userLogin.status).toBe(200);
+    const userToken = userLogin.body.token;
+
+    // Both ADMIN and USER receive all 9 seeded active Thai categories across departments
+    for (const token of [adminToken, userToken]) {
+      const catRes = await request(app)
+        .get('/api/Procurement/categories')
+        .set('Authorization', `Bearer ${token}`);
+      expect(catRes.status).toBe(200);
+      expect(Array.isArray(catRes.body)).toBe(true);
+      const activeCats = catRes.body.filter((c: any) => c.isActive);
+      expect(activeCats.length).toBeGreaterThanOrEqual(9);
+      const names = activeCats.map((c: any) => c.name);
+      expect(names).toContain('ยาและเวชภัณฑ์มิใช่ยา');
+      expect(names).toContain('วัสดุการแพทย์');
+      expect(names).toContain('วัสดุสำนักงาน');
+      expect(names).toContain('จ้างเหมาบริการและซ่อมบำรุง');
+      expect(names).toContain('ครุภัณฑ์การแพทย์และสิ่งก่อสร้าง');
+    }
+
+    // Creating PO / HO with missing or whitespace category must be rejected (HTTP 400)
+    for (const recType of ['PURCHASE', 'HIRING']) {
+      const missingCatRes = await request(app)
+        .post('/api/Procurement/procurements')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          requestDate: '2026-11-25',
+          category: '   ',
+          itemCount: 1,
+          amount: 1000,
+          company: 'บริษัท ทดสอบ จำกัด',
+          type: recType,
+          force: true,
+        });
+      expect(missingCatRes.status).toBe(400);
+    }
+
+    // Create PO and HO with non-default Thai categories and verify persistence
+    const createPo = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        requestDate: '2026-11-25',
+        category: 'ยาและเวชภัณฑ์มิใช่ยา',
+        itemCount: 3,
+        amount: 15000,
+        company: 'บริษัท เภสัชกรรมไทย จำกัด',
+        remarks: 'จัดซื้อยาตามหมวดที่เลือก',
+        type: 'PURCHASE',
+        force: true,
+      });
+    expect(createPo.status).toBe(201);
+
+    const createHo = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        requestDate: '2026-11-25',
+        category: 'วัสดุไฟฟ้าและวิทยุ',
+        itemCount: 2,
+        amount: 8500,
+        company: 'หจก. สามชุกการไฟฟ้า',
+        remarks: 'จ้างซ่อมระบบไฟฟ้า',
+        type: 'HIRING',
+        force: true,
+      });
+    expect(createHo.status).toBe(201);
+
+    // Reject PATCH with empty category
+    const rejectEmptyPatch = await request(app)
+      .patch(`/api/Procurement/procurements/${createPo.body.id}`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ category: '' });
+    expect(rejectEmptyPatch.status).toBe(400);
+
+    // Deactivate 'วัสดุไฟฟ้าและวิทยุ' and verify existing HO record preserves its category on read & edit
+    await dbExecute(`UPDATE procurement_categories SET is_active = 0 WHERE name = ?`, [
+      'วัสดุไฟฟ้าและวิทยุ',
+    ]);
+    const hoAfterDeactivate = await request(app)
+      .get(`/api/Procurement/procurements/${createHo.body.id}`)
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(hoAfterDeactivate.status).toBe(200);
+    expect(hoAfterDeactivate.body.record.category).toBe('วัสดุไฟฟ้าและวิทยุ');
+
+    // Editing another field preserves the inactive category and existing document numbers
+    const patchHoRemarks = await request(app)
+      .patch(`/api/Procurement/procurements/${createHo.body.id}`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        category: 'วัสดุไฟฟ้าและวิทยุ',
+        remarks: 'อัปเดตหมายเหตุโดยคงหมวดเดิมที่ปิดใช้งาน',
+      });
+    expect(patchHoRemarks.status).toBe(200);
+
+    const hoAfterPatch = await request(app)
+      .get(`/api/Procurement/procurements/${createHo.body.id}`)
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(hoAfterPatch.status).toBe(200);
+    expect(hoAfterPatch.body.record.category).toBe('วัสดุไฟฟ้าและวิทยุ');
+    expect(hoAfterPatch.body.record.officialNumber).toBe(createHo.body.officialNumber);
+    expect(hoAfterPatch.body.record.requestId).toBe(createHo.body.requestId);
+  });
+});
+
 
 
 

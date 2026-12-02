@@ -54,6 +54,58 @@ import {
   WorkflowStatusIndicator,
 } from './ui/EnterpriseUI';
 
+export interface ProcurementCategoryOption {
+  key: string;
+  value: string;
+  label: string;
+  isHistorical: boolean;
+}
+
+export function buildProcurementCategoryOptions(
+  categories: ProcurementCategory[],
+  editingCategory?: string | null
+): {
+  options: ProcurementCategoryOption[];
+  hasActiveCategories: boolean;
+} {
+  const seen = new Set<string>();
+  const activeOptions: ProcurementCategoryOption[] = [];
+
+  for (const c of categories) {
+    if (!c.isActive) continue;
+    const trimmed = (c.name || '').trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    activeOptions.push({
+      key: c.id,
+      value: c.name,
+      label: c.name,
+      isHistorical: false,
+    });
+  }
+
+  const options = [...activeOptions];
+  const saved = editingCategory ?? '';
+  if (saved.trim() !== '' && !activeOptions.some((opt) => opt.value === saved)) {
+    const knownInactive = categories.some(
+      (c) => !c.isActive && (c.name || '').trim() === saved.trim()
+    );
+    options.unshift({
+      key: `historical-${saved}`,
+      value: saved,
+      label: knownInactive
+        ? `${saved} (ปิดใช้งานแล้ว)`
+        : `${saved} (หมวดเดิม)`,
+      isHistorical: true,
+    });
+  }
+
+  return {
+    options,
+    hasActiveCategories: activeOptions.length > 0,
+  };
+}
+
 interface Props {
   type: RecordType;
   currentUser: User;
@@ -152,7 +204,13 @@ export const ProcurementRegistryView: React.FC<Props> = ({
   const [chronologyWarningModal, setChronologyWarningModal] = useState<
     string | null
   >(null);
+  const [categoryError, setCategoryError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const categoryDropdown = useMemo(
+    () => buildProcurementCategoryOptions(categories, editingRecord?.category),
+    [categories, editingRecord]
+  );
 
   // Quick Linked Document Modal (Consideration / Receiving)
   const [docModal, setDocModal] = useState<{
@@ -479,18 +537,11 @@ export const ProcurementRegistryView: React.FC<Props> = ({
   };
 
   const openCreateModal = () => {
-    const defaultCat =
-      categories.find(
-        (c) => c.isActive && c.departmentId === currentUser.departmentId
-      )?.name ||
-      categories.find((c) => c.isActive)?.name ||
-      'วัสดุสำนักงาน';
-
     setEditingRecord(null);
     setAmountMode(type === RecordType.OTHER ? 'UNVALUED_NULL' : 'VALUED');
     setFormData({
       requestDate: new Date().toISOString().split('T')[0],
-      category: defaultCat,
+      category: '',
       itemCount: 1,
       amountInput: '',
       company: '',
@@ -502,6 +553,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
       receiveDate: '',
       deliveryNoteNo: '',
     });
+    setCategoryError(null);
     setShowConfirmSave(false);
     setChronologyWarningModal(null);
     setIsFormDirty(false);
@@ -520,7 +572,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
     }
     setFormData({
       requestDate: rec.requestDate,
-      category: rec.category,
+      category: rec.category || '',
       itemCount: rec.itemCount,
       amountInput:
         rec.amount !== null &&
@@ -537,6 +589,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
       receiveDate: rec.receiving?.receiveDate || '',
       deliveryNoteNo: rec.receiving?.deliveryNoteNo || '',
     });
+    setCategoryError(null);
     setShowConfirmSave(false);
     setChronologyWarningModal(null);
     setIsFormDirty(false);
@@ -553,8 +606,15 @@ export const ProcurementRegistryView: React.FC<Props> = ({
   };
 
   const submitForm = async (forceSave = false) => {
+    if (!formData.category || !formData.category.trim()) {
+      setShowConfirmSave(false);
+      setCategoryError('กรุณาเลือกหมวดพัสดุ');
+      return;
+    }
+
     setSaving(true);
     setError(null);
+    setCategoryError(null);
 
     let finalAmount: number | null = null;
     if (amountMode === 'UNVALUED_NULL') {
@@ -2551,6 +2611,11 @@ export const ProcurementRegistryView: React.FC<Props> = ({
               onChange={() => setIsFormDirty(true)}
               onSubmit={(e) => {
                 e.preventDefault();
+                if (!formData.category || !formData.category.trim()) {
+                  setCategoryError('กรุณาเลือกหมวดพัสดุ');
+                  return;
+                }
+                setCategoryError(null);
                 setShowConfirmSave(true);
               }}
               className="p-4 sm:p-6 overflow-y-auto space-y-4 flex-1"
@@ -2630,27 +2695,50 @@ export const ProcurementRegistryView: React.FC<Props> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="sm:col-span-2">
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  <label
+                    htmlFor="procurement-category-select"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
                     หมวดพัสดุ <span className="text-red-600">*</span>
                   </label>
-                  <input
-                    type="text"
+                  <select
+                    id="procurement-category-select"
                     required
-                    list="procurement-category-list"
                     value={formData.category}
-                    onChange={(e) =>
-                      setFormData({ ...formData, category: e.target.value })
-                    }
-                    placeholder="เลือกหรือพิมพ์หมวดพัสดุ"
-                    className="w-full h-10 px-3 text-sm border border-slate-300 rounded-xl focus:border-teal-700"
-                  />
-                  <datalist id="procurement-category-list">
-                    {categories
-                      .filter((c) => c.isActive)
-                      .map((c) => (
-                        <option key={c.id} value={c.name} />
-                      ))}
-                  </datalist>
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setFormData({ ...formData, category: nextVal });
+                      if (nextVal.trim()) {
+                        setCategoryError(null);
+                      }
+                    }}
+                    className="w-full h-10 px-3 text-sm border border-slate-300 rounded-xl bg-white focus:border-teal-700 cursor-pointer appearance-auto"
+                  >
+                    <option value="">-- เลือกหมวดพัสดุ --</option>
+                    {categoryDropdown.options.map((opt) => (
+                      <option key={opt.key} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  {!categoryDropdown.hasActiveCategories && (
+                    <p
+                      role="status"
+                      className="mt-1.5 text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5"
+                    >
+                      {editingRecord && formData.category
+                        ? 'ไม่พบหมวดพัสดุที่เปิดใช้งานในระบบ (กำลังใช้หมวดพัสดุเดิมของรายการนี้)'
+                        : 'ไม่พบข้อมูลหมวดพัสดุที่เปิดใช้งานในระบบ กรุณาติดต่อผู้ดูแลระบบเพื่อเพิ่มหรือเปิดใช้งานหมวดพัสดุ'}
+                    </p>
+                  )}
+                  {categoryError && (
+                    <p
+                      role="alert"
+                      className="mt-1 text-xs font-medium text-red-600"
+                    >
+                      {categoryError}
+                    </p>
+                  )}
                 </div>
 
                 <div>
