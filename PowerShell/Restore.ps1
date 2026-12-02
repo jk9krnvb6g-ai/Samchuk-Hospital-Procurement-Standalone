@@ -1,0 +1,51 @@
+# =============================================================================
+# Samchuk Hospital Procurement Standalone — Easy Deployment Kit (SAM-DEV V1.3)
+# File: PowerShell/Restore.ps1
+# Target OS: Windows Server 2025 Standard (10.2.0.23:4102)
+# =============================================================================
+#
+# มาตรฐาน SAM-DEV V1.3 (Restore):
+#   - คงความเข้ากันได้กับ V1.1/V1.2 Restore.ps1 โดยเรียกใช้กลไกย้อนกลับและตรวจสอบ
+#     ความสมบูรณ์จาก PowerShell/Rollback.ps1 (ตรวจสอบ SHA-256, ตรวจ DB Compatibility,
+#     สำรองสถานะก่อนกู้คืน, รักษา Config/.env.production ปัจจุบัน และไม่ทับฐานข้อมูลอัตโนมัติ)
+# =============================================================================
+
+param(
+    [string]$BackupDirectory = "",
+    [string]$TargetCommit    = "",
+    [switch]$RestoreConfig,
+    [switch]$Force,
+    [string]$ServiceName     = "ProcurementStandalone",
+    [string]$InstallRoot     = "D:\WebApps\Procurement",
+    [string]$BackupRoot      = "D:\Backups\Procurement",
+    [string]$StagingRoot     = "D:\Deployments\Procurement",
+    [string]$HostIp          = "10.2.0.23",
+    [int]$Port               = 4102,
+    [string]$NodeRuntimeExe  = "D:\WebApps\Procurement\Runtime\node-v22.23.5-win-x64\node.exe"
+)
+
+$ErrorActionPreference = "Stop"
+
+$rollbackScript = Join-Path $PSScriptRoot "Rollback.ps1"
+if (-not (Test-Path $rollbackScript)) {
+    throw "[FAIL-CLOSED] ไม่พบสคริปต์ '$rollbackScript'"
+}
+
+$rbArgs = @{
+    ServiceName    = $ServiceName
+    InstallRoot    = $InstallRoot
+    BackupRoot     = $BackupRoot
+    HostIp         = $HostIp
+    Port           = $Port
+    NodeRuntimeExe = $NodeRuntimeExe
+}
+if ($BackupDirectory) { $rbArgs["BackupDirectory"] = $BackupDirectory }
+if ($TargetCommit)    { $rbArgs["TargetCommit"]    = $TargetCommit }
+if ($RestoreConfig)   { $rbArgs["RestoreConfig"]   = $true }
+if ($Force)           { $rbArgs["Force"]           = $true }
+
+& $rollbackScript @rbArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "[FAIL-CLOSED] Restore/Rollback ล้มเหลว (Exit Code: $LASTEXITCODE)"
+}
+exit 0

@@ -2892,6 +2892,149 @@ describe('Part 7: Procurement Category Dropdown & Categories API Verification (B
   });
 });
 
+describe('Part 8: SAM-DEV V1.3 Final Edition — Easy Deployment Kit & Bilingual Documentation Suite', () => {
+  it('verifies BAT/, PowerShell/, Docs/, and root README.txt / README.md exist and follow SAM-DEV V1.3 file organization', () => {
+    const requiredFiles = [
+      'README.md',
+      'README.txt',
+      'BAT/Install_Procurement.bat',
+      'BAT/Update_Procurement.bat',
+      'BAT/Rollback_Procurement.bat',
+      'BAT/Backup_Procurement.bat',
+      'BAT/Check_Procurement.bat',
+      'BAT/Restart_Procurement.bat',
+      'BAT/README.txt',
+      'PowerShell/Install.ps1',
+      'PowerShell/Update.ps1',
+      'PowerShell/Rollback.ps1',
+      'PowerShell/Backup.ps1',
+      'PowerShell/Check.ps1',
+      'PowerShell/Restart.ps1',
+      'PowerShell/Restore.ps1',
+      'PowerShell/Uninstall.ps1',
+      'PowerShell/README.txt',
+      'Docs/README.txt',
+      'Docs/EASY_DEPLOYMENT_KIT_GUIDE.md',
+      'docs/README.txt',
+    ];
 
+    for (const relPath of requiredFiles) {
+      const fullPath = path.join(process.cwd(), relPath);
+      expect(fs.existsSync(fullPath)).toBe(true);
+      const stat = fs.statSync(fullPath);
+      expect(stat.size).toBeGreaterThan(100);
+    }
 
+    // Verify all bilingual README.txt files contain Thai first, then English
+    const bilingualReadmes = [
+      'README.txt',
+      'BAT/README.txt',
+      'PowerShell/README.txt',
+      'Docs/README.txt',
+      'docs/README.txt',
+    ];
+
+    for (const relPath of bilingualReadmes) {
+      const content = fs.readFileSync(path.join(process.cwd(), relPath), 'utf8');
+      const thaiIdx = content.indexOf('[ภาษาไทย]');
+      const engIdx = content.indexOf('[ENGLISH]');
+      expect(thaiIdx).toBeGreaterThanOrEqual(0);
+      expect(engIdx).toBeGreaterThan(thaiIdx);
+      expect(content).toContain('ProcurementStandalone');
+      expect(content).toContain('4102');
+    }
+  });
+
+  it('verifies all BAT/*.bat wrappers enforce relative paths (%~dp0..\\PowerShell\\...), quoted SCRIPT_PATH, Thai messages, and EXIT /B %EXIT_CODE%', () => {
+    const batMappings: Array<{ bat: string; ps1: string }> = [
+      { bat: 'BAT/Install_Procurement.bat', ps1: 'Install.ps1' },
+      { bat: 'BAT/Update_Procurement.bat', ps1: 'Update.ps1' },
+      { bat: 'BAT/Rollback_Procurement.bat', ps1: 'Rollback.ps1' },
+      { bat: 'BAT/Backup_Procurement.bat', ps1: 'Backup.ps1' },
+      { bat: 'BAT/Check_Procurement.bat', ps1: 'Check.ps1' },
+      { bat: 'BAT/Restart_Procurement.bat', ps1: 'Restart.ps1' },
+    ];
+
+    for (const { bat, ps1 } of batMappings) {
+      const content = fs.readFileSync(path.join(process.cwd(), bat), 'utf8');
+      expect(content).toContain('chcp 65001');
+      expect(content).toContain(`SET "SCRIPT_PATH=%~dp0..\\PowerShell\\${ps1}"`);
+      expect(content).toContain('-NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_PATH%"');
+      expect(content).toContain('SET "EXIT_CODE=%ERRORLEVEL%"');
+      expect(content).toContain('EXIT /B %EXIT_CODE%');
+      expect(content).toContain('ProcurementStandalone');
+      expect(content).toContain('10.2.0.23:4102');
+    }
+  });
+
+  it('verifies PowerShell/*.ps1 implement SAM-DEV V1.3 In-Place Update, Lock File, Read-Only Check, Verified Backup, App-Only Rollback, and Safety Prohibitions', () => {
+    const installPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Install.ps1'), 'utf8');
+    const updatePs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Update.ps1'), 'utf8');
+    const rollbackPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Rollback.ps1'), 'utf8');
+    const backupPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Backup.ps1'), 'utf8');
+    const checkPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Check.ps1'), 'utf8');
+    const restartPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Restart.ps1'), 'utf8');
+
+    // 1. Install, Update, Rollback, and Restart enforce exclusive lock file (deployment-operation.lock)
+    for (const scriptContent of [installPs1, updatePs1, rollbackPs1, restartPs1]) {
+      expect(scriptContent).toContain('deployment-operation.lock');
+      expect(scriptContent).toContain('[System.IO.FileMode]::CreateNew');
+    }
+
+    // No script contains destructive DB commands
+    for (const scriptContent of [installPs1, updatePs1, rollbackPs1, backupPs1, checkPs1, restartPs1]) {
+      expect(scriptContent).not.toContain('DROP DATABASE');
+      expect(scriptContent).not.toContain('TRUNCATE TABLE');
+    }
+
+    // 2. Install.ps1 & Update.ps1 prohibit running npm under NT AUTHORITY\SYSTEM and pin Node runtime
+    for (const scriptContent of [installPs1, updatePs1]) {
+      expect(scriptContent).toContain('IsSystem');
+      expect(scriptContent).toContain('NT AUTHORITY\\SYSTEM');
+      expect(scriptContent).toContain('node-v22.23.5-win-x64');
+      expect(scriptContent).toContain('NT AUTHORITY\\LocalService');
+      expect(scriptContent).toContain('icacls.exe');
+    }
+
+    // 3. Update.ps1 implements SAM-DEV V1.3 In-Place Update lessons (git fetch, git checkout --detach, npm ci --ignore-scripts, tsx check, auto-rollback)
+    expect(updatePs1).toContain('Backup.ps1');
+    expect(updatePs1).toContain('git fetch origin');
+    expect(updatePs1).toContain('checkout --detach');
+    expect(updatePs1).toContain('ci --ignore-scripts');
+    expect(updatePs1).toContain('run lint');
+    expect(updatePs1).toContain('run build');
+    expect(updatePs1).toContain('--import tsx -e');
+    expect(updatePs1).toContain('Invoke-AutomaticAppRollback');
+    expect(updatePs1).toContain('check-health.ps1');
+    expect(updatePs1).not.toMatch(/git\s+reset\s+--hard/i);
+
+    // 4. Rollback.ps1 restores only Application from verified backup without automatic DB rollback
+    expect(rollbackPs1).toContain('backup_manifest.json');
+    expect(rollbackPs1).toContain('release_metadata.json');
+    expect(rollbackPs1).toContain('ไม่ย้อนกลับฐานข้อมูล');
+    expect(rollbackPs1).toContain('db-schema-audit.ts');
+    expect(rollbackPs1).toContain('check-health.ps1');
+
+    // 5. Backup.ps1 verifies SHA-256 hashes, backup_manifest.json, runtime tsx import, and NTFS ACL protection
+    expect(backupPs1).toContain('Get-FileHash');
+    expect(backupPs1).toContain('backup_manifest.json');
+    expect(backupPs1).toContain('release_metadata.json');
+    expect(backupPs1).toContain('--import tsx -e');
+    expect(backupPs1).toContain('icacls.exe');
+
+    // 6. Check.ps1 is 100% Read-Only, checks Service, Port 4102, Cert, DB Target, Health APIs, and masks secrets
+    expect(checkPs1).toContain('Read-Only');
+    expect(checkPs1).toContain('ProcurementStandalone');
+    expect(checkPs1).toContain('4102');
+    expect(checkPs1).toContain('check-certificate.ps1');
+    expect(checkPs1).toContain('check-health.ps1');
+    expect(checkPs1).toContain('Mask-SensitiveLogLine');
+    expect(checkPs1).not.toContain('Stop-Service');
+    expect(checkPs1).not.toContain('Restart-Service');
+
+    // 7. Built-in web system update remains disabled by default (BUILTIN_SYSTEM_UPDATE_ENABLED=false)
+    const envExample = fs.readFileSync(path.join(process.cwd(), '.env.example'), 'utf8');
+    expect(envExample).toContain('BUILTIN_SYSTEM_UPDATE_ENABLED=false');
+  });
+});
 

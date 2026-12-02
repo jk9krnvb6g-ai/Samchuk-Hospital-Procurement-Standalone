@@ -1,0 +1,236 @@
+# =============================================================================
+# Samchuk Hospital Procurement Standalone — Easy Deployment Kit (SAM-DEV V1.3)
+# File: PowerShell/Check.ps1
+# Target OS: Windows Server 2025 Standard (10.2.0.23:4102)
+# =============================================================================
+#
+# มาตรฐาน SAM-DEV V1.3 (Read-Only Health & Status Check):
+#   1. ตรวจสอบ Windows Service (ProcurementStandalone) และ Process ID
+#   2. ตรวจสอบ Port 4102 และความเป็นเจ้าของโปรเซส
+#   3. ตรวจสอบใบรับรอง HTTPS (Trusted Certificate & SAN 10.2.0.23 — ไม่ใช้ TLS Bypass)
+#   4. ตรวจสอบ Database Target จาก Config (แสดง TEST / PRODUCTION ชัดเจนโดยไม่เผยรหัสผ่าน)
+#   5. ตรวจสอบการเชื่อมต่อฐานข้อมูลและ Schema Audit แบบ Read-Only (/health/ready & db-schema-audit)
+#   6. ตรวจสอบ Version และ Running Git Commit จริง (/health/version เทียบกับ App Commit)
+#   7. ตรวจสอบ Error Log ล่าสุดโดยกรองข้อมูลลับ (Redacted Secrets)
+#   8. ทำงานแบบ Read-Only 100% ไม่แก้ไขไฟล์ บริการ หรือฐานข้อมูลใดๆ
+# =============================================================================
+
+param(
+    [string]$ServiceName      = "ProcurementStandalone",
+    [string]$InstallRoot      = "D:\WebApps\Procurement",
+    [string]$BackupRoot       = "D:\Backups\Procurement",
+    [string]$HostIp           = "10.2.0.23",
+    [int]$Port                = 4102,
+    [string]$ExpectedDbEngine = "mysql",
+    [string]$ExpectedCommit   = "",
+    [string]$NodeRuntimeExe   = "D:\WebApps\Procurement\Runtime\node-v22.23.5-win-x64\node.exe",
+    [switch]$RunOfflineDbAudit
+)
+
+$ErrorActionPreference = "Stop"
+
+function Mask-SensitiveLogLine {
+    param([string]$Line)
+    if (-not $Line) { return "" }
+    $masked = $Line -replace '(?i)((?:password|passwd|pwd|secret|token|authorization|api_key|jwt_secret)\s*[:=]\s*)([^\s,;"]+)', '$1***REDACTED***'
+    $masked = $masked -replace '(?i)(Bearer\s+)[A-Za-z0-9\-_\.]+', '$1***REDACTED***'
+    return $masked
+}
+
+function Read-SafeConfigSummary {
+    param([string]$ConfigDir)
+    $envPath = if (Test-Path "$ConfigDir\.env.production") { "$ConfigDir\.env.production" } elseif (Test-Path "$ConfigDir\.env") { "$ConfigDir\.env" } else { "" }
+    $dbEngine = "mysql"
+    $dbHost = "10.1.0.201"
+    $dbPort = "3306"
+    $dbName = "unknown"
+    $autoMigrate = "false"
+    $builtinUpdate = "false"
+
+    if ($envPath -and (Test-Path $envPath)) {
+        foreach ($line in (Get-Content -Path $envPath -Encoding UTF8)) {
+            if ($line -match '^\s*(?:PROCUREMENT_DB_ENGINE|DB_ENGINE)\s*=\s*(.+)$') { $dbEngine = $matches[1].Trim().Trim('"').Trim("'") }
+            if ($line -match '^\s*(?:PROCUREMENT_DB_HOST|DB_HOST)\s*=\s*(.+)$')     { $dbHost = $matches[1].Trim().Trim('"').Trim("'") }
+            if ($line -match '^\s*(?:PROCUREMENT_DB_PORT|DB_PORT)\s*=\s*(.+)$')     { $dbPort = $matches[1].Trim().Trim('"').Trim("'") }
+            if ($line -match '^\s*(?:PROCUREMENT_DB_NAME|DB_NAME)\s*=\s*(.+)$')     { $dbName = $matches[1].Trim().Trim('"').Trim("'") }
+            if ($line -match '^\s*AUTO_MIGRATE\s*=\s*(.+)$')                        { $autoMigrate = $matches[1].Trim().Trim('"').Trim("'") }
+            if ($line -match '^\s*BUILTIN_SYSTEM_UPDATE_ENABLED\s*=\s*(.+)$')       { $builtinUpdate = $matches[1].Trim().Trim('"').Trim("'") }
+        }
+    }
+    $envMode = if ($dbName -match 'test') { "TEST DATABASE (ฐานข้อมูลทดสอบ)" } else { "PRODUCTION DATABASE (ฐานข้อมูลใช้งานจริง)" }
+    return @{
+        EnvFile       = $envPath
+        DbEngine      = $dbEngine
+        DbHost        = $dbHost
+        DbPort        = $dbPort
+        DbName        = $dbName
+        EnvMode       = $envMode
+        AutoMigrate   = $autoMigrate
+        BuiltinUpdate = $builtinUpdate
+    }
+}
+
+Write-Host "============================================================================" -ForegroundColor Cyan
+Write-Host "  [SAM-DEV V1.3] ตรวจสอบสถานะระบบทะเบียนคุมพัสดุ (Read-Only Check)" -ForegroundColor Cyan
+Write-Host "  Server: https://${HostIp}:${Port}/Procurement/ | Service: $ServiceName" -ForegroundColor Cyan
+Write-Host "============================================================================" -ForegroundColor Cyan
+
+$appDir = "$InstallRoot\App"
+$configDir = "$InstallRoot\Config"
+$certDir = "$InstallRoot\Certs"
+$logDir = "$InstallRoot\Logs"
+
+# 1. แสดงและตรวจสอบ Database Target & Safety Flags (ไม่แสดงรหัสผ่าน/Secrets)
+$cfg = Read-SafeConfigSummary -ConfigDir $configDir
+if (-not $cfg.EnvFile) {
+    throw "[CHECK FAIL] ไม่พบไฟล์ตั้งค่าระบบที่ $configDir\.env.production หรือ $configDir\.env"
+}
+Write-Host ""
+Write-Host "[1/7] ข้อมูลการตั้งค่าและฐานข้อมูลเป้าหมาย (Database Target — Read-Only):" -ForegroundColor Cyan
+Write-Host "      Config File                 : $($cfg.EnvFile)"
+Write-Host "      Database Engine / Host      : $($cfg.DbEngine) @ $($cfg.DbHost):$($cfg.DbPort)"
+Write-Host "      Database Target Name        : $($cfg.DbName)" -ForegroundColor Yellow
+Write-Host "      Environment Mode            : $($cfg.EnvMode)" -ForegroundColor $(if ($cfg.DbName -match 'test') { "Yellow" } else { "Green" })
+Write-Host "      Safety Flags                : AUTO_MIGRATE=$($cfg.AutoMigrate), BUILTIN_SYSTEM_UPDATE_ENABLED=$($cfg.BuiltinUpdate)"
+
+# 2. ตรวจสอบ Commit ในโฟลเดอร์ App (Git HEAD & release_metadata.json)
+$diskGitCommit = "unknown"
+if (Test-Path "$appDir\.git") {
+    Push-Location $appDir
+    try {
+        $sha = (& git rev-parse HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $sha) { $diskGitCommit = $sha.Trim() }
+    } finally {
+        Pop-Location
+    }
+}
+$metaCommit = "unknown"
+if (Test-Path "$appDir\release_metadata.json") {
+    try {
+        $m = Get-Content -Path "$appDir\release_metadata.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($m.gitCommit) { $metaCommit = ([string]$m.gitCommit).Trim() }
+    } catch {}
+}
+Write-Host ""
+Write-Host "[2/7] ข้อมูลเวอร์ชันบนดิสก์ (Installed Application Files):" -ForegroundColor Cyan
+Write-Host "      App Directory               : $appDir"
+Write-Host "      Git HEAD Commit             : $diskGitCommit"
+Write-Host "      release_metadata.json       : $metaCommit"
+
+# 3. ตรวจสอบใบรับรอง HTTPS บนดิสก์
+Write-Host ""
+Write-Host "[3/7] ตรวจสอบไฟล์ใบรับรอง HTTPS (Certificate & SAN):" -ForegroundColor Cyan
+$certPath = if (Test-Path "$certDir\procurement.crt") { "$certDir\procurement.crt" } else { "$certDir\server.crt" }
+$keyPath  = if (Test-Path "$certDir\procurement.key") { "$certDir\procurement.key" } else { "$certDir\server.key" }
+$certScript = if (Test-Path "$appDir\scripts\check-certificate.ps1") {
+    "$appDir\scripts\check-certificate.ps1"
+} elseif (Test-Path (Join-Path $PSScriptRoot "..\scripts\check-certificate.ps1")) {
+    (Join-Path $PSScriptRoot "..\scripts\check-certificate.ps1")
+} else { "" }
+
+if ($certScript) {
+    & $certScript -CertPath $certPath -KeyPath $keyPath -ExpectedIp $HostIp
+    if ($LASTEXITCODE -ne 0) {
+        throw "[CHECK FAIL] การตรวจสอบใบรับรอง HTTPS ไม่ผ่าน (Exit Code: $LASTEXITCODE)"
+    }
+} else {
+    if (-not (Test-Path $certPath) -or -not (Test-Path $keyPath)) {
+        throw "[CHECK FAIL] ไม่พบไฟล์ใบรับรอง HTTPS ที่ $certPath หรือ $keyPath"
+    }
+}
+
+# 4. ตรวจสอบ Windows Service, Port 4102, HTTPS Handshake, Database Connection, Frontend Assets และ Running Commit
+Write-Host ""
+Write-Host "[4/7] ตรวจสอบสถานะบริการ Windows Service, Port $Port, HTTPS และ Health Endpoints:" -ForegroundColor Cyan
+$effectiveExpectedCommit = if ($ExpectedCommit) {
+    $ExpectedCommit
+} elseif ($diskGitCommit -ne "unknown" -and $diskGitCommit.Length -ge 7) {
+    $diskGitCommit.Substring(0, 7)
+} elseif ($metaCommit -ne "unknown" -and $metaCommit.Length -ge 7) {
+    $metaCommit.Substring(0, 7)
+} else { "" }
+
+$healthScript = if (Test-Path "$appDir\scripts\check-health.ps1") {
+    "$appDir\scripts\check-health.ps1"
+} elseif (Test-Path (Join-Path $PSScriptRoot "..\scripts\check-health.ps1")) {
+    (Join-Path $PSScriptRoot "..\scripts\check-health.ps1")
+} else {
+    throw "[CHECK FAIL] ไม่พบสคริปต์ check-health.ps1"
+}
+
+$healthParams = @{
+    HostIp           = $HostIp
+    Port             = $Port
+    ServiceName      = $ServiceName
+    InstallRoot      = $InstallRoot
+    ExpectedDbEngine = $ExpectedDbEngine
+}
+if ($effectiveExpectedCommit) {
+    $healthParams["ExpectedCommit"] = $effectiveExpectedCommit
+}
+& $healthScript @healthParams
+if ($LASTEXITCODE -ne 0) {
+    throw "[CHECK FAIL] การตรวจสอบ Health Check ไม่ผ่าน (Exit Code: $LASTEXITCODE)"
+}
+
+# 5. ตรวจสอบโครงสร้างฐานข้อมูลเชิงลึกแบบ Read-Only (เมื่อระบุ -RunOfflineDbAudit)
+Write-Host ""
+Write-Host "[5/7] ตรวจสอบการเชื่อมต่อฐานข้อมูลและความเข้ากันได้ของ Schema:" -ForegroundColor Cyan
+if ($RunOfflineDbAudit -and (Test-Path $NodeRuntimeExe) -and (Test-Path "$appDir\scripts\db-schema-audit.ts")) {
+    Push-Location $appDir
+    $prevEnv = $env:PROCUREMENT_ENV_FILE
+    try {
+        $env:PROCUREMENT_ENV_FILE = $cfg.EnvFile
+        $tsxCli = "$appDir\node_modules\tsx\dist\cli.mjs"
+        if (Test-Path $tsxCli) {
+            & $NodeRuntimeExe $tsxCli scripts/db-schema-audit.ts
+        } else {
+            & $NodeRuntimeExe --import tsx scripts/db-schema-audit.ts
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "[CHECK FAIL] Read-Only Database Schema Audit ไม่ผ่าน (Exit Code: $LASTEXITCODE)"
+        }
+    } finally {
+        $env:PROCUREMENT_ENV_FILE = $prevEnv
+        Pop-Location
+    }
+} else {
+    Write-Host "      [PASS] ตรวจสอบผ่าน /api/Procurement/health/ready (Database Connected & Schema Compatible)" -ForegroundColor Green
+}
+
+# 6. ตรวจสอบสถานะ Operation Lock
+Write-Host ""
+Write-Host "[6/7] ตรวจสอบสถานะ Operation Lock:" -ForegroundColor Cyan
+$opLockPath = "$configDir\deployment-operation.lock"
+if (Test-Path $opLockPath) {
+    Write-Host "      [WARN] พบไฟล์ล็อกการทำงานค้างอยู่ที่: $opLockPath" -ForegroundColor Yellow
+} else {
+    Write-Host "      [PASS] ไม่มีงาน Install/Update/Rollback ค้างอยู่" -ForegroundColor Green
+}
+
+# 7. ตรวจสอบ Error Log ล่าสุดโดยปกปิด Secrets (Read-Only Sanitized Error Log)
+Write-Host ""
+Write-Host "[7/7] ตรวจสอบบันทึกข้อผิดพลาดล่าสุด (Sanitized Recent Error Logs):" -ForegroundColor Cyan
+$errorFiles = @()
+if (Test-Path "$logDir\error.log") { $errorFiles += "$logDir\error.log" }
+if (Test-Path "$logDir\Service\$ServiceName.err.log") { $errorFiles += "$logDir\Service\$ServiceName.err.log" }
+
+if ($errorFiles.Count -eq 0) {
+    Write-Host "      [PASS] ไม่พบไฟล์ Error Log หรือยังไม่มีข้อผิดพลาดถูกบันทึก" -ForegroundColor Green
+} else {
+    foreach ($ef in $errorFiles) {
+        $tailLines = Get-Content -Path $ef -Tail 8 -ErrorAction SilentlyContinue | Where-Object { $_.Trim().Length -gt 0 }
+        if (-not $tailLines -or $tailLines.Count -eq 0) {
+            Write-Host "      [$ef] : ว่าง (ไม่มีข้อผิดพลาด)" -ForegroundColor Green
+        } else {
+            Write-Host "      [$ef] (แสดงสูงสุด 8 บรรทัดล่าสุด — ปกปิดข้อมูลลับแล้ว):" -ForegroundColor Yellow
+            foreach ($tl in $tailLines) {
+                Write-Host "        $(Mask-SensitiveLogLine -Line $tl)" -ForegroundColor Gray
+            }
+        }
+    }
+}
+
+Write-Host ""
+Write-Host "=== [CHECK PASSED] ระบบ $ServiceName ทำงานปกติ (DB Target: $($cfg.DbName) [$($cfg.EnvMode)]) ===" -ForegroundColor Green
+exit 0

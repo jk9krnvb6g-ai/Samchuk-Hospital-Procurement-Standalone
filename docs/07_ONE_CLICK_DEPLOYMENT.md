@@ -26,30 +26,45 @@
 
 ---
 
-## 2. วิธีใช้งาน One-Click Deployment
+## 2. ชุดเครื่องมือมาตรฐาน SAM-DEV V1.3 Easy Deployment Kit (`BAT/` & `PowerShell/`)
 
-คลิกขวาที่ไฟล์ `D:\WebApps\Procurement\App\Deploy_Procurement.bat` แล้วเลือก **Run as administrator** หรือรันผ่าน PowerShell:
+ตามมาตรฐาน **SAM-DEV V1.3 FINAL EDITION** ระบบได้จัดเตรียมชุดเครื่องมือติดตั้ง อัปเดต ย้อนกลับ สำรองข้อมูล และตรวจสอบสถานะไว้ในโฟลเดอร์ `BAT\`, `PowerShell\` และ `Docs\` ซึ่งจะถูกคัดลอกไปเก็บไว้นอกโฟลเดอร์ `App` ที่ `D:\WebApps\Procurement\Tools\`:
+
+- `D:\WebApps\Procurement\Tools\BAT\Install_Procurement.bat` -> เรียก `..\PowerShell\Install.ps1`
+- `D:\WebApps\Procurement\Tools\BAT\Update_Procurement.bat` -> เรียก `..\PowerShell\Update.ps1` (อัปเดตแบบ In-Place Update `git fetch` + `git checkout --detach` + `npm ci --ignore-scripts` + `npm run build` + `tsx` check + `icacls` `NT AUTHORITY\LocalService` + Auto-Rollback)
+- `D:\WebApps\Procurement\Tools\BAT\Rollback_Procurement.bat` -> เรียก `..\PowerShell\Rollback.ps1` (ย้อนกลับเฉพาะ Application Snapshot ล่าสุดโดยไม่ย้อนกลับฐานข้อมูลอัตโนมัติ)
+- `D:\WebApps\Procurement\Tools\BAT\Backup_Procurement.bat` -> เรียก `..\PowerShell\Backup.ps1`
+- `D:\WebApps\Procurement\Tools\BAT\Check_Procurement.bat` -> เรียก `..\PowerShell\Check.ps1` (Read-Only 100%)
+- `D:\WebApps\Procurement\Tools\BAT\Restart_Procurement.bat` -> เรียก `..\PowerShell\Restart.ps1`
+
+ดูรายละเอียดฉบับเต็มได้ที่ `Docs/EASY_DEPLOYMENT_KIT_GUIDE.md` และ `README.txt`
+
+---
+
+## 3. วิธีใช้งาน One-Click Deployment
+
+คลิกขวาที่ไฟล์ `D:\WebApps\Procurement\Tools\BAT\Update_Procurement.bat` (หรือ `D:\WebApps\Procurement\App\Deploy_Procurement.bat`) แล้วเลือก **Run as administrator** หรือรันผ่าน PowerShell:
 
 ```powershell
-cd D:\WebApps\Procurement\App
-.\Deploy_Procurement.bat
+D:\WebApps\Procurement\Tools\BAT\Update_Procurement.bat
 ```
 
-ตัวเลือกเพิ่มเติมเมื่อรันผ่าน `Deploy_Procurement.ps1`:
-- อัปเดตจาก Branch ที่ระบุ:
+ตัวเลือกเพิ่มเติมเมื่อรันผ่าน `PowerShell\Update.ps1` หรือ `deployment\Deploy_Procurement.ps1`:
+- อัปเดตไปยัง Approved Commit หรือ Branch ที่ระบุ:
   ```powershell
-  powershell -ExecutionPolicy Bypass -File .\deployment\Deploy_Procurement.ps1 -Branch "main"
+  powershell -ExecutionPolicy Bypass -File D:\WebApps\Procurement\Tools\PowerShell\Update.ps1 -ApprovedCommit "origin/main"
   ```
 - สร้างและอัปเดตจากโค้ดในเครื่องโดยไม่ดึงจาก Git (กรณีทดสอบออฟไลน์):
   ```powershell
-  powershell -ExecutionPolicy Bypass -File .\deployment\Deploy_Procurement.ps1 -SkipGitPull
+  powershell -ExecutionPolicy Bypass -File D:\WebApps\Procurement\Tools\PowerShell\Update.ps1 -SkipGitFetch
   ```
 
 ---
 
-## 3. กลไกการย้อนกลับอัตโนมัติ (Automatic Rollback)
+## 4. กลไกการย้อนกลับอัตโนมัติ (Automatic Rollback)
 
-หากขั้นตอนที่ 3 ถึง 8 เกิดข้อผิดพลาด หรือ Health Check หลังรีสตาร์ทไม่ผ่าน (`HTTP 503` หรือพอร์ต `4102` ไม่ตอบสนอง):
+หากขั้นตอนการอัปเดตเกิดข้อผิดพลาด หรือ Health Check หลังรีสตาร์ทไม่ผ่าน (`HTTP 503` หรือพอร์ต `4102` ไม่ตอบสนอง):
 1. สคริปต์จะหยุดบริการ `ProcurementStandalone` ชั่วคราว
-2. คืนค่าโฟลเดอร์ `dist`, `backend`, `src` และไฟล์ `package*.json` จาก Snapshot ล่าสุดใน `D:\Backups\Procurement\Application\pre_deploy_*\`
+2. คืนค่าโฟลเดอร์ `dist`, `backend`, `src` และไฟล์ `package*.json` จาก Snapshot ล่าสุดใน `D:\Backups\Procurement\Application\pre_deploy_*\` (และย้อนกลับ Git Commit เดิม)
 3. เริ่มต้นบริการ `ProcurementStandalone` ใหม่และตรวจสอบ `/health/ready` ซ้ำเพื่อให้ระบบกลับมาใช้งานได้ทันที
+

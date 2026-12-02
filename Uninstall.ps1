@@ -1,14 +1,7 @@
 # =============================================================================
-# Samchuk Hospital Procurement Standalone — Standard Uninstaller (SAM-DEV V1.2)
-# File: Uninstall.ps1
+# Samchuk Hospital Procurement Standalone — Standard Uninstaller (SAM-DEV V1.3)
+# File: Uninstall.ps1 (Root Compatibility Entry Point -> PowerShell\Uninstall.ps1)
 # Target OS: Windows Server 2025 Standard (10.2.0.23)
-# =============================================================================
-#
-# Standard Contract (SAM-DEV V1.2 Section 9 & 10):
-#   - Stops and unregisters ONLY the ProcurementStandalone Windows Service
-#   - Removes the ProcurementStandaloneUpdater Scheduled Task if present
-#   - NEVER deletes Database (procurement_db), Config (D:\WebApps\Procurement\Config),
-#     Certificates (D:\WebApps\Procurement\Certs), or Backups (D:\Backups\Procurement) automatically
 # =============================================================================
 
 param(
@@ -16,34 +9,28 @@ param(
     [string]$TaskName    = "ProcurementStandaloneUpdater",
     [string]$InstallRoot = "D:\WebApps\Procurement",
     [string]$BackupRoot  = "D:\Backups\Procurement",
-    [int]$Port           = 4102
+    [int]$Port           = 4102,
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
 
-function Assert-NativeExitCode {
-    param([string]$Context)
-    if ($LASTEXITCODE -ne 0) {
-        throw "[FAIL-CLOSED] Command failed during '$Context' with Exit Code $LASTEXITCODE."
-    }
+$kitScript = Join-Path $PSScriptRoot "PowerShell\Uninstall.ps1"
+if (-not (Test-Path $kitScript)) {
+    throw "[FAIL-CLOSED] Missing PowerShell\Uninstall.ps1 at '$kitScript'"
 }
 
-Write-Host "=== [SAM-DEV V1.2] Uninstalling Service '$ServiceName' (Preserving Database, Config, Certs & Backups) ===" -ForegroundColor Cyan
-
-# 1. Remove Independent Updater Scheduled Task if present
-$taskCheck = & schtasks.exe /Query /TN $TaskName 2>$null
-if ($LASTEXITCODE -eq 0) {
-    & schtasks.exe /Delete /TN $TaskName /F | Out-Null
-    Assert-NativeExitCode "schtasks.exe /Delete $TaskName"
-    Write-Host "Removed Independent Updater Scheduled Task: $TaskName" -ForegroundColor Green
+$forwardArgs = @{
+    ServiceName = $ServiceName
+    TaskName    = $TaskName
+    InstallRoot = $InstallRoot
+    BackupRoot  = $BackupRoot
+    Port        = $Port
 }
+if ($Force) { $forwardArgs["Force"] = $true }
 
-# 2. Stop and unregister Windows Service via uninstall-windows-service.ps1
-$uninstScript = Join-Path $PSScriptRoot "scripts\uninstall-windows-service.ps1"
-if (Test-Path $uninstScript) {
-    & $uninstScript -ServiceName $ServiceName -InstallRoot $InstallRoot -Port $Port
-    Assert-NativeExitCode "uninstall-windows-service.ps1"
+& $kitScript @forwardArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "[FAIL-CLOSED] PowerShell\Uninstall.ps1 failed with Exit Code $LASTEXITCODE."
 }
-
-Write-Host "=== [UNINSTALL COMPLETE] Service '$ServiceName' removed. Database, '$InstallRoot\Config', '$InstallRoot\Certs', and '$BackupRoot' were preserved safely. ===" -ForegroundColor Green
 exit 0

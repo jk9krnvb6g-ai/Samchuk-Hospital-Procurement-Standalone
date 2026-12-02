@@ -1,7 +1,7 @@
 # ระบบทะเบียนคุมพัสดุ โรงพยาบาลสามชุก (Samchuk Hospital Procurement Standalone)
-**Production Hardening V1.0 — Single-Port HTTPS Enterprise Edition**
+**Production Hardening V1.0 — SAM-DEV V1.3 Final Edition (Single-Port HTTPS Enterprise Edition)**
 
-ระบบสารสนเทศเพื่อการบริหารจัดการทะเบียนคุมการจัดซื้อ (`PO`) การจัดจ้าง (`HO`) และทะเบียนคุมเอกสารอื่นๆ (`OTHER`) สำหรับโรงพยาบาลสามชุก จังหวัดสุพรรณบุรี ออกแบบในรูปแบบ **Standalone Full-Stack Application** รองรับการรันบน **Windows Server 2025 Standard (`10.2.0.23`)** เชื่อมต่อฐานข้อมูล **MySQL / MariaDB (`10.1.0.201:3306`)** ผ่านพอร์ต HTTPS เดียว (`4102`)
+ระบบสารสนเทศเพื่อการบริหารจัดการทะเบียนคุมการจัดซื้อ (`PO`) การจัดจ้าง (`HO`) และทะเบียนคุมเอกสารอื่นๆ (`OTHER`) สำหรับโรงพยาบาลสามชุก จังหวัดสุพรรณบุรี ออกแบบในรูปแบบ **Standalone Full-Stack Application** รองรับการรันบน **Windows Server 2025 Standard (`10.2.0.23`)** เชื่อมต่อฐานข้อมูล **MySQL / MariaDB (`10.1.0.201:3306`)** ผ่านพอร์ต HTTPS เดียว (`4102`) และมาพร้อม **SAM-DEV V1.3 Easy Deployment Kit** สำหรับติดตั้ง อัปเดต ย้อนกลับ สำรองข้อมูล และตรวจสอบระบบผ่านไฟล์ `.bat` และ PowerShell
 
 ---
 
@@ -10,21 +10,41 @@
 | รายการ | ค่ามาตรฐาน Production |
 | :--- | :--- |
 | **Application Server** | `10.2.0.23` (Windows Server 2025 Standard) |
-| **Database Server** | `10.1.0.201:3306` (MySQL / MariaDB — `samchuk_procurement`) |
+| **Database Server** | `10.1.0.201:3306` (MariaDB 10.11 — `procurement_db_test` / `samchuk_procurement`) |
 | **Single-Port HTTPS** | Port `4102` (TLS 1.2 / 1.3) |
 | **Frontend URL** | `https://10.2.0.23:4102/Procurement/` |
 | **Backend API Base URL** | `https://10.2.0.23:4102/api/Procurement/` |
 | **Health Probes** | `/api/Procurement/health/live`, `/health/ready`, `/health/version` |
 | **Windows Service Name** | `ProcurementStandalone` (*Samchuk Hospital Procurement Standalone*) |
-| **Installation Root** | `D:\WebApps\Procurement\` (`App\`, `Config\`, `Certs\`, `Logs\`, `Service\`) |
+| **Service Account** | `NT AUTHORITY\LocalService` (Least-Privilege) |
+| **Pinned Node.js Runtime** | `D:\WebApps\Procurement\Runtime\node-v22.23.5-win-x64\node.exe` |
+| **Installation Root** | `D:\WebApps\Procurement\` (`App\`, `Config\`, `Certs\`, `Logs\`, `Service\`, `Runtime\`, `Tools\`) |
+| **Easy Deployment Kit (Server)** | `D:\WebApps\Procurement\Tools\` (`BAT\`, `PowerShell\`, `Docs\`) |
 | **Backup Root** | `D:\Backups\Procurement\` (`Application\`, `Database\`, `Releases\`) |
 
 ---
 
-## 2. สารบัญเอกสารคู่มือระบบฉบับสมบูรณ์ (`/docs/`)
+## 2. โครงสร้างชุดเครื่องมือ SAM-DEV V1.3 Easy Deployment Kit
 
-เอกสารทั้งหมดจัดทำเป็นภาษาไทยแยกตามหมวดหมู่การติดตั้ง ความปลอดภัย และการดูแลรักษาระบบครบทั้ง 14 ฉบับ:
+เอกสารแบบสองภาษา (ไทยและอังกฤษ — `README.txt`) มีอยู่ในทุกโฟลเดอร์สำคัญ:
 
+- **`/README.txt`** — คู่มือภาพรวมระบบ โครงสร้างโฟลเดอร์ และวิธีใช้งาน Easy Deployment Kit (TH/EN)
+- **`/BAT/`** — ไฟล์ `.bat` สำหรับผู้ดูแลระบบคลิกขวา **Run as administrator** (ใช้ Relative Path `%~dp0..\PowerShell\...` และส่งคืน `%ERRORLEVEL%`):
+  - `Install_Procurement.bat` — ติดตั้งหรือซ่อมแซมระบบและ Windows Service
+  - `Update_Procurement.bat` — อัปเดตระบบแบบ In-Place Update พร้อมสำรองข้อมูลก่อนอัปเดตและ Auto-Rollback เมื่อไม่ผ่าน Health Check
+  - `Rollback_Procurement.bat` — ย้อนกลับเฉพาะส่วน Application (`App`) ไปยัง Snapshot ล่าสุดที่ตรวจสอบแล้ว (ไม่ย้อนกลับฐานข้อมูลอัตโนมัติ)
+  - `Backup_Procurement.bat` — สำรองข้อมูล Application + Config + Database พร้อมไฟล์ `.sha256` และ `backup_manifest.json`
+  - `Check_Procurement.bat` — ตรวจสอบสุขภาพระบบแบบ Read-Only 100% (Service, Port `4102`, Certificate, Database, Thai UTF-8 `utf8mb4`, Health API)
+  - `Restart_Procurement.bat` — รีสตาร์ทเฉพาะ Service `ProcurementStandalone` พร้อมตรวจ Health Check
+  - `README.txt` — คู่มือการใช้งานไฟล์ `.bat` (TH/EN)
+- **`/PowerShell/`** — สคริปต์ PowerShell หลักที่ทำงานเบื้องหลัง (`Install.ps1`, `Update.ps1`, `Rollback.ps1`, `Backup.ps1`, `Check.ps1`, `Restart.ps1`, `Restore.ps1`, `Uninstall.ps1`, `README.txt`)
+- **`/Docs/`** และ **`/docs/`** — เอกสารคู่มือระบบ (`Docs/README.txt`, `Docs/EASY_DEPLOYMENT_KIT_GUIDE.md` และคู่มือสถาปัตยกรรม 14 ฉบับใน `/docs/`)
+
+---
+
+## 3. สารบัญเอกสารคู่มือระบบฉบับสมบูรณ์ (`/docs/` & `/Docs/`)
+
+- [00. คู่มือชุดเครื่องมือ SAM-DEV V1.3 Easy Deployment Kit](./Docs/EASY_DEPLOYMENT_KIT_GUIDE.md)
 1. [01. สถาปัตยกรรมระบบ (System Architecture)](./docs/01_ARCHITECTURE.md)
 2. [02. คู่มือการติดตั้งบน Windows Server 2025 (Installation Guide)](./docs/02_INSTALLATION_WINDOWS_SERVER.md)
 3. [03. การกำหนดค่าสภาพแวดล้อม (Environment Configuration Guide)](./docs/03_ENV_CONFIGURATION.md)
@@ -42,23 +62,26 @@
 
 ---
 
-## 3. คำสั่งสำคัญสำหรับการดูแลระบบ
+## 4. คำสั่งสำคัญสำหรับการดูแลระบบ
 
 ```powershell
-# 1. ตรวจสอบโครงสร้างฐานข้อมูล MySQL (Read-Only 100%)
-npm run db:audit
+# 1. ตรวจสอบสุขภาพระบบแบบครบวงจร (Read-Only 100%)
+D:\WebApps\Procurement\Tools\BAT\Check_Procurement.bat
 
-# 2. ตรวจสอบคำสั่ง Migration (Dry-Run) และสั่งรันจริงเมื่ออนุมัติ
-npm run db:migrate
-npm run db:migrate -- --approve-migrations
+# 2. สำรองข้อมูลระบบและฐานข้อมูลก่อนดำเนินการสำคัญ
+D:\WebApps\Procurement\Tools\BAT\Backup_Procurement.bat
 
-# 3. รันชุดทดสอบอัตโนมัติ (45 Regression & Security Test Cases)
+# 3. อัปเดตระบบด้วย SAM-DEV V1.3 In-Place Update พร้อม Auto-Rollback
+D:\WebApps\Procurement\Tools\BAT\Update_Procurement.bat
+
+# 4. ย้อนกลับ Application ไปยัง Snapshot ล่าสุด (เมื่อต้องการ Rollback)
+D:\WebApps\Procurement\Tools\BAT\Rollback_Procurement.bat
+
+# 5. รีสตาร์ทเฉพาะ Service ProcurementStandalone พร้อมตรวจ Health Check
+D:\WebApps\Procurement\Tools\BAT\Restart_Procurement.bat
+
+# 6. รันชุดทดสอบอัตโนมัติและตรวจสอบโครงสร้างฐานข้อมูล
 npm test
-
-# 4. ตรวจสอบใบรับรอง HTTPS และสุขภาพของระบบ
-powershell -ExecutionPolicy Bypass -File .\scripts\check-certificate.ps1
-powershell -ExecutionPolicy Bypass -File .\scripts\check-health.ps1
-
-# 5. อัปเดตระบบแบบคลิกเดียวพร้อมระบบย้อนกลับอัตโนมัติ (One-Click Deploy)
-.\Deploy_Procurement.bat
+npm run db:audit
 ```
+
