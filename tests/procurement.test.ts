@@ -2894,7 +2894,10 @@ describe('Part 7: Procurement Category Dropdown & Categories API Verification (B
 
 describe('Part 8: SAM-DEV V1.3 Final Edition — Static Script & Docs Contract Checks (Live Windows Server 2025 Runtime NOT TESTED here)', () => {
   it('verifies BAT/, PowerShell/, unified docs/ (without Docs/), and root README.txt / README.md exist cleanly', () => {
-    expect(fs.existsSync(path.join(process.cwd(), 'Docs'))).toBe(false);
+    const rootEntries = fs.readdirSync(process.cwd());
+
+    expect(rootEntries).toContain('docs');
+    expect(rootEntries).not.toContain('Docs');
 
     const requiredFiles = [
       'README.md',
