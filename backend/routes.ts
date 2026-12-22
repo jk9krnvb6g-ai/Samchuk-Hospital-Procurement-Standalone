@@ -27,6 +27,7 @@ import os from 'os';
 import path from 'path';
 import {
   checkBackdatedChronologyTx,
+  checkStepBackdatedChronologyTx,
   dbExecute,
   dbQuery,
   formatDbTimestamp,
@@ -37,6 +38,7 @@ import {
   hasTable,
   normalizeDbDate,
   parseDbTimestamp,
+  previewNextNumbersTx,
   validateDatabaseCompatibility,
   withTransaction,
 } from './db';
@@ -56,19 +58,17 @@ import {
 } from './systemUpdater';
 import {
   extractMasterSequencePrefix,
-  formatMasterSequenceNumber,
-  formatOfficialNumber,
   getFiscalQuarter,
   getFiscalYear,
-  getFiscalYearDateRange,
+  isValidIsoDateString,
   parseMasterSequenceNumber,
   parseOfficialRunningNumber,
-  resolveWorkGroupPrefix,
   shouldIssueOfficialNumber,
 } from '../src/shared/numbering';
 import {
   AuditAction,
   AuditFieldChange,
+  BackdateWarningDetails,
   ProcurementRecord,
   ProcurementState,
   RecordType,
@@ -1709,137 +1709,31 @@ router.post(
       const { type, amount, requestDate, departmentId } = req.body || {};
       const targetDeptId = departmentId || req.user!.departmentId;
       const targetDate = normalizeDbDate(requestDate) || new Date().toISOString().split('T')[0];
-      const fy = getFiscalYear(targetDate);
-      const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
 
-      const deptRows = await dbQuery(
-        `SELECT * FROM departments WHERE id = ?`,
-        [targetDeptId]
-      );
-      const rawReqPrefix = deptRows[0]?.request_prefix || deptRows[0]?.doc_prefix;
-      const reqPrefix = String(rawReqPrefix || '').trim() || 'สพ.';
-      const formattedReqPrefix = reqPrefix.endsWith('/') ? reqPrefix : `${reqPrefix}/`;
-
-      let storedMasterSeq = 0;
-      if (hasTable('document_sequences')) {
-        const seqRows = await dbQuery<{ current_seq: number }>(
-          `SELECT current_seq FROM document_sequences
-           WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ?`,
-          [fy, formattedReqPrefix]
-        );
-        storedMasterSeq = Number(seqRows[0]?.current_seq ?? 0);
+      if (!isValidIsoDateString(targetDate)) {
+        res.status(400).json({
+          success: false,
+          message: 'รูปแบบวันที่ไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)',
+        });
+        return;
       }
 
-      const pattern = `${reqPrefix}%`;
-      const hasProcFy = hasColumn('procurements', 'fiscal_year');
-      const [rowsP, rowsC, rowsR] = await Promise.all([
-        hasProcFy
-          ? dbQuery<{ val: string }>(
-              `SELECT request_id AS val FROM procurements
-               WHERE request_id LIKE ?
-                 AND (request_date BETWEEN ? AND ? OR request_date BETWEEN ? AND ? OR fiscal_year = ?)`,
-              [pattern, start, end, thaiStart, thaiEnd, fy]
-            )
-          : dbQuery<{ val: string }>(
-              `SELECT request_id AS val FROM procurements
-               WHERE request_id LIKE ?
-                 AND (request_date BETWEEN ? AND ? OR request_date BETWEEN ? AND ?)`,
-              [pattern, start, end, thaiStart, thaiEnd]
-            ),
-        dbQuery<{ val: string }>(
-          `SELECT consideration_number AS val FROM considerations
-           WHERE consideration_number LIKE ?
-             AND (consideration_date BETWEEN ? AND ? OR consideration_date BETWEEN ? AND ?)`,
-          [pattern, start, end, thaiStart, thaiEnd]
-        ),
-        dbQuery<{ val: string }>(
-          `SELECT delivery_note_no AS val FROM receivings
-           WHERE delivery_note_no LIKE ?
-             AND (receive_date BETWEEN ? AND ? OR receive_date BETWEEN ? AND ?)`,
-          [pattern, start, end, thaiStart, thaiEnd]
-        ),
-      ]);
-
-      let maxMasterNum = 0;
-      for (const r of [...rowsP, ...rowsC, ...rowsR]) {
-        const n = parseMasterSequenceNumber(r.val);
-        if (n > maxMasterNum) maxMasterNum = n;
-      }
-
-      const nextMasterSeq = Math.max(maxMasterNum, storedMasterSeq) + 1;
-      const previewRequestId = formatMasterSequenceNumber(formattedReqPrefix, nextMasterSeq);
-
-      let previewOfficialNumber: string | null = null;
       const parsedAmount =
         amount === null || amount === undefined || amount === '' ? null : Number(amount);
 
-      if (shouldIssueOfficialNumber(parsedAmount, type)) {
-        const wgId = deptRows[0]?.work_group_id || 'default_wg';
-        const wgRows = await dbQuery<{ prefix: string }>(
-          `SELECT prefix FROM work_groups WHERE id = ?`,
-          [wgId]
-        );
-        const resolvedWgPrefix = resolveWorkGroupPrefix(
-          type || RecordType.PURCHASE,
-          wgRows[0]?.prefix
-        );
-
-        let storedOffSeq = 0;
-        if (hasTable('document_sequences')) {
-          const offSeqRows = await dbQuery<{ current_seq: number }>(
-            `SELECT current_seq FROM document_sequences
-             WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
-            [
-              `OFFICIAL_${type || RecordType.PURCHASE}`,
-              fy,
-              `${wgId}:${resolvedWgPrefix}`,
-            ]
-          );
-          storedOffSeq = Number(offSeqRows[0]?.current_seq ?? 0);
+      const preview = await previewNextNumbersTx(
+        { query: dbQuery },
+        {
+          type: type || RecordType.PURCHASE,
+          amount: parsedAmount,
+          requestDate: targetDate,
+          departmentId: targetDeptId,
         }
-
-        const offRows = hasProcFy
-          ? await dbQuery<{ official_number: string }>(
-              `SELECT p.official_number
-               FROM procurements p
-               LEFT JOIN departments d ON p.department_id = d.id
-               WHERE (d.work_group_id = ? OR ? = 'default_wg')
-                 AND p.type = ?
-                 AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)
-                 AND p.official_number LIKE ?`,
-              [wgId, wgId, type || RecordType.PURCHASE, start, end, thaiStart, thaiEnd, fy, `${resolvedWgPrefix}%`]
-            )
-          : await dbQuery<{ official_number: string }>(
-              `SELECT p.official_number
-               FROM procurements p
-               LEFT JOIN departments d ON p.department_id = d.id
-               WHERE (d.work_group_id = ? OR ? = 'default_wg')
-                 AND p.type = ?
-                 AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)
-                 AND p.official_number LIKE ?`,
-              [wgId, wgId, type || RecordType.PURCHASE, start, end, thaiStart, thaiEnd, `${resolvedWgPrefix}%`]
-            );
-
-        let maxOffNum = 0;
-        for (const r of offRows) {
-          const n = parseOfficialRunningNumber(r.official_number, resolvedWgPrefix);
-          if (n > maxOffNum) maxOffNum = n;
-        }
-
-        const nextOffSeq = Math.max(maxOffNum, storedOffSeq) + 1;
-        previewOfficialNumber = formatOfficialNumber(
-          type || RecordType.PURCHASE,
-          resolvedWgPrefix,
-          nextOffSeq,
-          fy
-        );
-      }
+      );
 
       res.json({
         success: true,
-        fiscalYear: fy,
-        previewRequestId,
-        previewOfficialNumber,
+        ...preview,
       });
     } catch (err: any) {
       res.status(500).json({
@@ -1881,6 +1775,58 @@ router.post(
     }
 
     const cleanRequestDate = normalizeDbDate(requestDate);
+    if (!isValidIsoDateString(cleanRequestDate)) {
+      res.status(400).json({
+        success: false,
+        message: 'รูปแบบวันที่คำขอไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)',
+      });
+      return;
+    }
+
+    let cleanInlineConsDate = '';
+    if (considerationDate && String(considerationDate).trim()) {
+      cleanInlineConsDate = normalizeDbDate(considerationDate);
+      if (!isValidIsoDateString(cleanInlineConsDate)) {
+        res.status(400).json({
+          success: false,
+          message: 'รูปแบบวันที่รายงานขอ/พิจารณาไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)',
+        });
+        return;
+      }
+      if (cleanInlineConsDate < cleanRequestDate) {
+        res.status(400).json({
+          success: false,
+          message: `วันที่พิจารณา (${cleanInlineConsDate}) ต้องไม่ย้อนหลังกว่าวันที่คำขอ (${cleanRequestDate})`,
+        });
+        return;
+      }
+    }
+
+    let cleanInlineRecvDate = '';
+    if (receiveDate && String(receiveDate).trim()) {
+      cleanInlineRecvDate = normalizeDbDate(receiveDate);
+      if (!isValidIsoDateString(cleanInlineRecvDate)) {
+        res.status(400).json({
+          success: false,
+          message: 'รูปแบบวันที่ตรวจรับพัสดุไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)',
+        });
+        return;
+      }
+      if (cleanInlineRecvDate < cleanRequestDate) {
+        res.status(400).json({
+          success: false,
+          message: `วันที่ตรวจรับ (${cleanInlineRecvDate}) ต้องไม่ย้อนหลังกว่าวันที่คำขอ (${cleanRequestDate})`,
+        });
+        return;
+      }
+      if (cleanInlineConsDate && cleanInlineRecvDate < cleanInlineConsDate) {
+        res.status(400).json({
+          success: false,
+          message: `วันที่ตรวจรับ (${cleanInlineRecvDate}) ต้องไม่ย้อนหลังกว่าวันที่รายงานขอ/พิจารณา (${cleanInlineConsDate})`,
+        });
+        return;
+      }
+    }
 
     // Parse nullable amount carefully: "" or null or undefined -> null; "0" or 0 -> 0.00
     let normalizedAmount: number | null = null;
@@ -1897,22 +1843,41 @@ router.post(
     }
 
     const targetDeptId = departmentId || req.user!.departmentId || 'dept_1';
+    const isForced = force === true;
 
     try {
       const result = await withTransaction(async (tx) => {
-        if (!force) {
-          const chrono = await checkBackdatedChronologyTx(tx, {
+        const chrono = await checkBackdatedChronologyTx(tx, {
+          type,
+          amount: normalizedAmount,
+          requestDate: cleanRequestDate,
+          departmentId: targetDeptId,
+        });
+
+        if (!chrono.valid && !isForced) {
+          const preview = await previewNextNumbersTx(tx, {
             type,
             amount: normalizedAmount,
             requestDate: cleanRequestDate,
             departmentId: targetDeptId,
           });
-          if (!chrono.valid) {
-            return {
-              isWarning: true,
-              message: chrono.message,
-            };
-          }
+          const warningDetails: BackdateWarningDetails = {
+            step: 'PROCUREMENT_CREATE',
+            requestedDate: cleanRequestDate,
+            latestDate: chrono.latestDate || cleanRequestDate,
+            latestNumber: chrono.latestNumber || null,
+            latestRequestId: chrono.latestRequestId || null,
+            expectedRequestId: preview.previewRequestId,
+            expectedOfficialNumber: preview.previewOfficialNumber,
+            fiscalYear: preview.fiscalYear,
+            issuesNumber: true,
+            recordType: type,
+          };
+          return {
+            isWarning: true as const,
+            message: chrono.message || 'วันที่คำขอย้อนหลังกว่ารายการล่าสุด ยืนยันการบันทึกย้อนหลังหรือไม่?',
+            warningDetails,
+          };
         }
 
         const finalRequestId = await generateMasterSequenceTx(tx, {
@@ -1985,7 +1950,7 @@ router.post(
         );
 
         let issuedConsiderationNumber: string | null = null;
-        if (considerationDate && String(considerationDate).trim()) {
+        if (cleanInlineConsDate) {
           const prefix = extractMasterSequencePrefix(finalRequestId);
           issuedConsiderationNumber =
             considerationNumber && String(considerationNumber).trim()
@@ -2006,7 +1971,7 @@ router.post(
             `cons_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
             finalRequestId,
             issuedConsiderationNumber,
-            normalizeDbDate(considerationDate),
+            cleanInlineConsDate,
           ];
           if (hasColumn('considerations', 'procurement_id')) {
             consCols.push('procurement_id');
@@ -2032,7 +1997,7 @@ router.post(
         }
 
         let issuedDeliveryNoteNo: string | null = null;
-        if (receiveDate && String(receiveDate).trim()) {
+        if (cleanInlineRecvDate) {
           const prefix = extractMasterSequencePrefix(finalRequestId);
           issuedDeliveryNoteNo =
             deliveryNoteNo && String(deliveryNoteNo).trim()
@@ -2053,7 +2018,7 @@ router.post(
             `recv_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
             finalRequestId,
             issuedDeliveryNoteNo,
-            normalizeDbDate(receiveDate),
+            cleanInlineRecvDate,
           ];
           if (hasColumn('receivings', 'procurement_id')) {
             recvCols.push('procurement_id');
@@ -2079,12 +2044,16 @@ router.post(
         }
 
         return {
-          isWarning: false,
+          isWarning: false as const,
           id: newId,
           requestId: finalRequestId,
           officialNumber: finalOfficialNumber,
           considerationNumber: issuedConsiderationNumber,
           deliveryNoteNo: issuedDeliveryNoteNo,
+          fiscalYear: fy,
+          wasBackdatedOverride: isForced && !chrono.valid,
+          chronoLatestDate: chrono.latestDate || null,
+          chronoLatestNumber: chrono.latestNumber || chrono.latestRequestId || null,
         };
       }, { operation: 'create_procurement' });
 
@@ -2093,6 +2062,7 @@ router.post(
           success: false,
           isWarning: true,
           message: result.message,
+          warningDetails: result.warningDetails,
         });
         return;
       }
@@ -2102,6 +2072,19 @@ router.post(
           ? 'ไม่ระบุจำนวนเงิน'
           : `${normalizedAmount.toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท`;
 
+      const backdateChanges: AuditFieldChange[] = result.wasBackdatedOverride
+        ? [
+            {
+              field: 'backdatedOverride',
+              label: 'ยืนยันบันทึกย้อนหลัง',
+              oldValue: result.chronoLatestDate
+                ? `${result.chronoLatestNumber || '-'} (${result.chronoLatestDate})`
+                : '-',
+              newValue: `ยืนยันบันทึกวันที่ ${cleanRequestDate}`,
+            },
+          ]
+        : [];
+
       await writeAuditLog({
         userId: req.user!.id,
         userName: req.user!.name,
@@ -2110,12 +2093,18 @@ router.post(
         requestId: result.requestId,
         details: `สร้างทะเบียน ${type}: ${category} (${amountLabel}) เลขที่คำขอ ${result.requestId}${
           result.officialNumber ? ` · เลขทะเบียน ${result.officialNumber}` : ''
-        }`,
+        }${result.wasBackdatedOverride ? ` · [ยืนยันบันทึกย้อนหลัง วันที่ ${cleanRequestDate}]` : ''}`,
+        changes: backdateChanges.length > 0 ? backdateChanges : undefined,
       });
 
       res.status(201).json({
         success: true,
-        ...result,
+        id: result.id,
+        requestId: result.requestId,
+        officialNumber: result.officialNumber,
+        considerationNumber: result.considerationNumber,
+        deliveryNoteNo: result.deliveryNoteNo,
+        fiscalYear: result.fiscalYear,
       });
     } catch (err: any) {
       console.error(
@@ -2156,6 +2145,7 @@ router.patch(
   async (req: Request, res: Response) => {
     const recordId = req.params.id;
     const body = req.body || {};
+    const isForced = body.force === true;
 
     try {
       const existingRows = await dbQuery(
@@ -2167,6 +2157,14 @@ router.patch(
         return;
       }
       const current = existingRows[0];
+
+      if (Boolean(Number(current.is_deleted ?? 0))) {
+        res.status(404).json({
+          success: false,
+          message: 'ไม่พบรายการทะเบียนที่ต้องการแก้ไข (รายการอยู่ในถังขยะ)',
+        });
+        return;
+      }
 
       if (Boolean(Number(current.is_locked ?? 0)) && req.user!.role !== 'ADMIN') {
         res.status(403).json({
@@ -2220,7 +2218,25 @@ router.patch(
       }
 
       const currentReqDate = normalizeDbDate(current.request_date);
-      const nextRequestDate = body.requestDate ? normalizeDbDate(body.requestDate) : currentReqDate;
+      let nextRequestDate = currentReqDate;
+      if (body.requestDate !== undefined) {
+        if (!String(body.requestDate || '').trim()) {
+          res.status(400).json({
+            success: false,
+            message: 'กรุณาระบุวันที่คำขอ',
+          });
+          return;
+        }
+        nextRequestDate = normalizeDbDate(body.requestDate);
+        if (!isValidIsoDateString(nextRequestDate)) {
+          res.status(400).json({
+            success: false,
+            message: 'รูปแบบวันที่คำขอไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)',
+          });
+          return;
+        }
+      }
+
       const nextCategory = body.category !== undefined ? String(body.category).trim() : current.category;
       const nextItemCount =
         body.itemCount !== undefined ? Number(body.itemCount) : Number(current.item_count);
@@ -2228,6 +2244,49 @@ router.patch(
       const nextRemarks = body.remarks !== undefined ? String(body.remarks).trim() : current.remarks;
       const nextDeptId = body.departmentId || current.department_id;
       const nextFy = getFiscalYear(nextRequestDate);
+
+      // Hard Validation against existing linked documents (NEVER bypassable with force)
+      const hasConsProcId = hasColumn('considerations', 'procurement_id');
+      const consRows = hasConsProcId
+        ? await dbQuery<{ consideration_date: string }>(
+            `SELECT consideration_date FROM considerations WHERE procurement_id = ? OR (procurement_id IS NULL AND request_id = ?)`,
+            [recordId, current.request_id]
+          )
+        : await dbQuery<{ consideration_date: string }>(
+            `SELECT consideration_date FROM considerations WHERE request_id = ?`,
+            [current.request_id]
+          );
+      if (consRows.length > 0 && consRows[0].consideration_date) {
+        const cleanConsDate = normalizeDbDate(consRows[0].consideration_date);
+        if (cleanConsDate && nextRequestDate > cleanConsDate) {
+          res.status(400).json({
+            success: false,
+            message: `วันที่คำขอ (${nextRequestDate}) ต้องไม่เกินวันที่รายงานขอ/พิจารณาเดิม (${cleanConsDate})`,
+          });
+          return;
+        }
+      }
+
+      const hasRecvProcId = hasColumn('receivings', 'procurement_id');
+      const recvRows = hasRecvProcId
+        ? await dbQuery<{ receive_date: string }>(
+            `SELECT receive_date FROM receivings WHERE procurement_id = ? OR (procurement_id IS NULL AND request_id = ?)`,
+            [recordId, current.request_id]
+          )
+        : await dbQuery<{ receive_date: string }>(
+            `SELECT receive_date FROM receivings WHERE request_id = ?`,
+            [current.request_id]
+          );
+      if (recvRows.length > 0 && recvRows[0].receive_date) {
+        const cleanRecvDate = normalizeDbDate(recvRows[0].receive_date);
+        if (cleanRecvDate && nextRequestDate > cleanRecvDate) {
+          res.status(400).json({
+            success: false,
+            message: `วันที่คำขอ (${nextRequestDate}) ต้องไม่เกินวันที่ตรวจรับเดิม (${cleanRecvDate})`,
+          });
+          return;
+        }
+      }
 
       const changes: AuditFieldChange[] = [];
       const oldAmount =
@@ -2284,7 +2343,63 @@ router.patch(
         });
       }
 
-      const updatedOfficialNumber = await withTransaction(async (tx) => {
+      const willIssueNewOfficial =
+        !current.official_number && shouldIssueOfficialNumber(nextAmount, current.type);
+      const shouldCheckChronology =
+        currentReqDate !== nextRequestDate ||
+        willIssueNewOfficial ||
+        nextDeptId !== current.department_id;
+
+      const txResult = await withTransaction(async (tx) => {
+        let wasBackdatedOverride = false;
+        let chronoLatestDate: string | null = null;
+        let chronoLatestLabel: string | null = null;
+
+        if (shouldCheckChronology) {
+          const chrono = await checkBackdatedChronologyTx(tx, {
+            type: current.type,
+            amount: nextAmount,
+            requestDate: nextRequestDate,
+            departmentId: nextDeptId,
+            excludeRecordId: recordId,
+          });
+          if (!chrono.valid) {
+            if (!isForced) {
+              const preview = willIssueNewOfficial
+                ? await previewNextNumbersTx(tx, {
+                    type: current.type,
+                    amount: nextAmount,
+                    requestDate: nextRequestDate,
+                    departmentId: nextDeptId,
+                  })
+                : null;
+              const warningDetails: BackdateWarningDetails = {
+                step: 'PROCUREMENT_EDIT',
+                requestedDate: nextRequestDate,
+                latestDate: chrono.latestDate || nextRequestDate,
+                latestNumber: chrono.latestNumber || null,
+                latestRequestId: chrono.latestRequestId || null,
+                expectedRequestId: current.request_id,
+                expectedOfficialNumber:
+                  preview?.previewOfficialNumber ?? current.official_number ?? null,
+                fiscalYear: nextFy,
+                issuesNumber: willIssueNewOfficial,
+                recordType: current.type,
+              };
+              return {
+                isWarning: true as const,
+                message:
+                  chrono.message ||
+                  'วันที่คำขอย้อนหลังกว่ารายการล่าสุด ยืนยันการบันทึกย้อนหลังหรือไม่?',
+                warningDetails,
+              };
+            }
+            wasBackdatedOverride = true;
+            chronoLatestDate = chrono.latestDate || null;
+            chronoLatestLabel = chrono.latestNumber || chrono.latestRequestId || null;
+          }
+        }
+
         let finalOfficial: string | null = current.official_number || null;
 
         // If record previously had no official number and now has amount >= 1, issue official number
@@ -2300,6 +2415,17 @@ router.patch(
             label: 'เลขที่สั่งซื้อ/สั่งจ้าง',
             oldValue: '-',
             newValue: finalOfficial,
+          });
+        }
+
+        if (wasBackdatedOverride) {
+          changes.push({
+            field: 'backdatedOverride',
+            label: 'ยืนยันบันทึกย้อนหลัง',
+            oldValue: chronoLatestDate
+              ? `${chronoLatestLabel || '-'} (${chronoLatestDate})`
+              : '-',
+            newValue: `ยืนยันบันทึกวันที่ ${nextRequestDate}`,
           });
         }
 
@@ -2339,8 +2465,22 @@ router.patch(
           setParams
         );
 
-        return finalOfficial;
-      });
+        return {
+          isWarning: false as const,
+          officialNumber: finalOfficial,
+          wasBackdatedOverride,
+        };
+      }, { operation: 'update_procurement' });
+
+      if (txResult.isWarning) {
+        res.status(409).json({
+          success: false,
+          isWarning: true,
+          message: txResult.message,
+          warningDetails: txResult.warningDetails,
+        });
+        return;
+      }
 
       if (changes.length > 0) {
         await writeAuditLog({
@@ -2349,14 +2489,20 @@ router.patch(
           action: 'UPDATE',
           recordId,
           requestId: current.request_id,
-          details: `แก้ไขข้อมูลทะเบียน (${changes.map((c) => c.label).join(', ')})`,
+          details: `แก้ไขข้อมูลทะเบียน (${changes.map((c) => c.label).join(', ')})${
+            txResult.wasBackdatedOverride
+              ? ` · [ยืนยันบันทึกย้อนหลัง วันที่ ${nextRequestDate}]`
+              : ''
+          }`,
           changes,
         });
       }
 
       res.json({
         success: true,
-        officialNumber: updatedOfficialNumber,
+        requestId: current.request_id,
+        officialNumber: txResult.officialNumber,
+        fiscalYear: nextFy,
       });
     } catch (err: any) {
       res.status(500).json({
@@ -2729,7 +2875,8 @@ router.put(
   requireRole(['ADMIN', 'USER']),
   async (req: Request, res: Response) => {
     const procurementId = req.params.id;
-    const { considerationNumber, considerationDate } = req.body || {};
+    const { considerationNumber, considerationDate, force } = req.body || {};
+    const isForced = force === true;
 
     if (!considerationDate || !String(considerationDate).trim()) {
       res.status(400).json({
@@ -2740,6 +2887,13 @@ router.put(
     }
 
     const cleanConsDate = normalizeDbDate(considerationDate);
+    if (!isValidIsoDateString(cleanConsDate)) {
+      res.status(400).json({
+        success: false,
+        message: 'รูปแบบวันที่รายงานขอซื้อ/ขอจ้างไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)',
+      });
+      return;
+    }
 
     try {
       const procRows = await dbQuery(`SELECT * FROM procurements WHERE id = ?`, [
@@ -2750,7 +2904,29 @@ router.put(
         return;
       }
       const proc = procRows[0];
+
+      if (Boolean(Number(proc.is_deleted ?? 0))) {
+        res.status(404).json({
+          success: false,
+          message: 'ไม่พบรายการทะเบียนหลัก (รายการอยู่ในถังขยะ)',
+        });
+        return;
+      }
+
+      if (
+        req.user!.role !== 'ADMIN' &&
+        proc.created_by !== req.user!.id &&
+        proc.department_id !== req.user!.departmentId
+      ) {
+        res.status(403).json({
+          success: false,
+          message: 'คุณไม่มีสิทธิ์บันทึกผลพิจารณาของหน่วยงานอื่น',
+        });
+        return;
+      }
+
       const cleanProcReqDate = normalizeDbDate(proc.request_date);
+      const procFiscalYear = Number(proc.fiscal_year || getFiscalYear(cleanProcReqDate));
 
       if (Boolean(Number(proc.is_locked ?? 0)) && req.user!.role !== 'ADMIN') {
         res.status(403).json({
@@ -2769,6 +2945,26 @@ router.put(
       }
 
       const result = await withTransaction(async (tx) => {
+        const hasRecvProcId = hasColumn('receivings', 'procurement_id');
+        const linkedRecv = hasRecvProcId
+          ? await tx.query<{ receive_date: string }>(
+              `SELECT receive_date FROM receivings WHERE procurement_id = ? OR (procurement_id IS NULL AND request_id = ?)`,
+              [procurementId, proc.request_id]
+            )
+          : await tx.query<{ receive_date: string }>(
+              `SELECT receive_date FROM receivings WHERE request_id = ?`,
+              [proc.request_id]
+            );
+        if (linkedRecv.length > 0 && linkedRecv[0].receive_date) {
+          const cleanRecvDate = normalizeDbDate(linkedRecv[0].receive_date);
+          if (cleanRecvDate && cleanConsDate > cleanRecvDate) {
+            return {
+              status: 'HARD_ERROR' as const,
+              message: `วันที่พิจารณา (${cleanConsDate}) ต้องไม่เกินวันที่ตรวจรับพัสดุเดิม (${cleanRecvDate})`,
+            };
+          }
+        }
+
         const hasConsProcId = hasColumn('considerations', 'procurement_id');
         const existing = hasConsProcId
           ? await tx.query(
@@ -2779,7 +2975,65 @@ router.put(
               proc.request_id,
             ]);
 
-        let finalNumber = considerationNumber ? String(considerationNumber).trim() : '';
+        const oldDate = existing[0]?.consideration_date
+          ? normalizeDbDate(existing[0].consideration_date)
+          : null;
+        const manualNumber = considerationNumber ? String(considerationNumber).trim() : '';
+        const shouldCheckChronology = existing.length === 0 || cleanConsDate !== oldDate;
+
+        let wasBackdatedOverride = false;
+        let chronoLatestDate: string | null = null;
+        let chronoLatestNumber: string | null = null;
+
+        if (shouldCheckChronology) {
+          const chrono = await checkStepBackdatedChronologyTx(tx, {
+            step: 'CONSIDERATION',
+            targetDate: cleanConsDate,
+            departmentId: proc.department_id,
+            fiscalYear: procFiscalYear,
+            excludeProcurementId: procurementId,
+          });
+          if (!chrono.valid) {
+            if (!isForced) {
+              const willAutoIssue =
+                !manualNumber && !(existing.length > 0 && existing[0].consideration_number);
+              const prefix = extractMasterSequencePrefix(proc.request_id);
+              const preview = willAutoIssue
+                ? await previewNextNumbersTx(tx, {
+                    type: proc.type,
+                    amount: null,
+                    requestDate: cleanProcReqDate,
+                    departmentId: proc.department_id,
+                    explicitPrefix: prefix,
+                  })
+                : null;
+              const warningDetails: BackdateWarningDetails = {
+                step: 'CONSIDERATION',
+                requestedDate: cleanConsDate,
+                latestDate: chrono.latestDate || cleanConsDate,
+                latestNumber: chrono.latestNumber || null,
+                expectedDocumentNumber: willAutoIssue
+                  ? preview?.previewRequestId || null
+                  : manualNumber || existing[0]?.consideration_number || null,
+                fiscalYear: procFiscalYear,
+                issuesNumber: willAutoIssue,
+                recordType: proc.type,
+              };
+              return {
+                status: 'WARNING' as const,
+                message:
+                  chrono.message ||
+                  'วันที่รายงานขอ/พิจารณาย้อนหลังกว่ารายการล่าสุด ยืนยันการบันทึกย้อนหลังหรือไม่?',
+                warningDetails,
+              };
+            }
+            wasBackdatedOverride = true;
+            chronoLatestDate = chrono.latestDate || null;
+            chronoLatestNumber = chrono.latestNumber || null;
+          }
+        }
+
+        let finalNumber = manualNumber;
         if (!finalNumber) {
           if (existing.length > 0 && existing[0].consideration_number) {
             finalNumber = existing[0].consideration_number;
@@ -2848,12 +3102,59 @@ router.put(
         }
 
         return {
+          status: 'SAVED' as const,
           considerationNumber: finalNumber,
           considerationDate: cleanConsDate,
           oldNumber: existing[0]?.consideration_number || null,
-          oldDate: existing[0]?.consideration_date ? normalizeDbDate(existing[0].consideration_date) : null,
+          oldDate,
+          wasBackdatedOverride,
+          chronoLatestDate,
+          chronoLatestNumber,
         };
-      });
+      }, { operation: 'save_consideration' });
+
+      if (result.status === 'HARD_ERROR') {
+        res.status(400).json({
+          success: false,
+          message: result.message,
+        });
+        return;
+      }
+
+      if (result.status === 'WARNING') {
+        res.status(409).json({
+          success: false,
+          isWarning: true,
+          message: result.message,
+          warningDetails: result.warningDetails,
+        });
+        return;
+      }
+
+      const changes: AuditFieldChange[] = [
+        {
+          field: 'considerationNumber',
+          label: 'เลขที่รายงานขอ/พิจารณา',
+          oldValue: result.oldNumber || '-',
+          newValue: result.considerationNumber,
+        },
+        {
+          field: 'considerationDate',
+          label: 'วันที่รายงานขอ/พิจารณา',
+          oldValue: result.oldDate || '-',
+          newValue: result.considerationDate,
+        },
+      ];
+      if (result.wasBackdatedOverride) {
+        changes.push({
+          field: 'backdatedOverride',
+          label: 'ยืนยันบันทึกย้อนหลัง',
+          oldValue: result.chronoLatestDate
+            ? `${result.chronoLatestNumber || '-'} (${result.chronoLatestDate})`
+            : '-',
+          newValue: `ยืนยันบันทึกวันที่ ${result.considerationDate}`,
+        });
+      }
 
       await writeAuditLog({
         userId: req.user!.id,
@@ -2861,27 +3162,17 @@ router.put(
         action: 'UPDATE',
         recordId: procurementId,
         requestId: proc.request_id,
-        details: `บันทึกผลพิจารณา/รายงานขอ เลขที่ ${result.considerationNumber} ลงวันที่ ${result.considerationDate}`,
-        changes: [
-          {
-            field: 'considerationNumber',
-            label: 'เลขที่รายงานขอ/พิจารณา',
-            oldValue: result.oldNumber || '-',
-            newValue: result.considerationNumber,
-          },
-          {
-            field: 'considerationDate',
-            label: 'วันที่รายงานขอ/พิจารณา',
-            oldValue: result.oldDate || '-',
-            newValue: result.considerationDate,
-          },
-        ],
+        details: `บันทึกผลพิจารณา/รายงานขอ เลขที่ ${result.considerationNumber} ลงวันที่ ${result.considerationDate}${
+          result.wasBackdatedOverride ? ' · [ยืนยันบันทึกย้อนหลัง]' : ''
+        }`,
+        changes,
       });
 
       res.json({
         success: true,
         considerationNumber: result.considerationNumber,
         considerationDate: result.considerationDate,
+        fiscalYear: procFiscalYear,
       });
     } catch (err: any) {
       res.status(500).json({
@@ -2898,7 +3189,8 @@ router.put(
   requireRole(['ADMIN', 'USER']),
   async (req: Request, res: Response) => {
     const procurementId = req.params.id;
-    const { deliveryNoteNo, receiveDate } = req.body || {};
+    const { deliveryNoteNo, receiveDate, force } = req.body || {};
+    const isForced = force === true;
 
     if (!receiveDate || !String(receiveDate).trim()) {
       res.status(400).json({
@@ -2909,6 +3201,13 @@ router.put(
     }
 
     const cleanRecvDate = normalizeDbDate(receiveDate);
+    if (!isValidIsoDateString(cleanRecvDate)) {
+      res.status(400).json({
+        success: false,
+        message: 'รูปแบบวันที่ตรวจรับพัสดุไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)',
+      });
+      return;
+    }
 
     try {
       const procRows = await dbQuery(`SELECT * FROM procurements WHERE id = ?`, [
@@ -2919,7 +3218,29 @@ router.put(
         return;
       }
       const proc = procRows[0];
+
+      if (Boolean(Number(proc.is_deleted ?? 0))) {
+        res.status(404).json({
+          success: false,
+          message: 'ไม่พบรายการทะเบียนหลัก (รายการอยู่ในถังขยะ)',
+        });
+        return;
+      }
+
+      if (
+        req.user!.role !== 'ADMIN' &&
+        proc.created_by !== req.user!.id &&
+        proc.department_id !== req.user!.departmentId
+      ) {
+        res.status(403).json({
+          success: false,
+          message: 'คุณไม่มีสิทธิ์บันทึกผลตรวจรับของหน่วยงานอื่น',
+        });
+        return;
+      }
+
       const cleanProcReqDate = normalizeDbDate(proc.request_date);
+      const procFiscalYear = Number(proc.fiscal_year || getFiscalYear(cleanProcReqDate));
 
       if (Boolean(Number(proc.is_locked ?? 0)) && req.user!.role !== 'ADMIN') {
         res.status(403).json({
@@ -2938,6 +3259,26 @@ router.put(
       }
 
       const result = await withTransaction(async (tx) => {
+        const hasConsProcId = hasColumn('considerations', 'procurement_id');
+        const linkedCons = hasConsProcId
+          ? await tx.query<{ consideration_date: string }>(
+              `SELECT consideration_date FROM considerations WHERE procurement_id = ? OR (procurement_id IS NULL AND request_id = ?)`,
+              [procurementId, proc.request_id]
+            )
+          : await tx.query<{ consideration_date: string }>(
+              `SELECT consideration_date FROM considerations WHERE request_id = ?`,
+              [proc.request_id]
+            );
+        if (linkedCons.length > 0 && linkedCons[0].consideration_date) {
+          const cleanConsDate = normalizeDbDate(linkedCons[0].consideration_date);
+          if (cleanConsDate && cleanRecvDate < cleanConsDate) {
+            return {
+              status: 'HARD_ERROR' as const,
+              message: `วันที่ตรวจรับ (${cleanRecvDate}) ต้องไม่ย้อนหลังกว่าวันที่รายงานขอ/พิจารณา (${cleanConsDate})`,
+            };
+          }
+        }
+
         const hasRecvProcId = hasColumn('receivings', 'procurement_id');
         const existing = hasRecvProcId
           ? await tx.query(
@@ -2948,7 +3289,65 @@ router.put(
               proc.request_id,
             ]);
 
-        let finalNumber = deliveryNoteNo ? String(deliveryNoteNo).trim() : '';
+        const oldDate = existing[0]?.receive_date
+          ? normalizeDbDate(existing[0].receive_date)
+          : null;
+        const manualNumber = deliveryNoteNo ? String(deliveryNoteNo).trim() : '';
+        const shouldCheckChronology = existing.length === 0 || cleanRecvDate !== oldDate;
+
+        let wasBackdatedOverride = false;
+        let chronoLatestDate: string | null = null;
+        let chronoLatestNumber: string | null = null;
+
+        if (shouldCheckChronology) {
+          const chrono = await checkStepBackdatedChronologyTx(tx, {
+            step: 'RECEIVING',
+            targetDate: cleanRecvDate,
+            departmentId: proc.department_id,
+            fiscalYear: procFiscalYear,
+            excludeProcurementId: procurementId,
+          });
+          if (!chrono.valid) {
+            if (!isForced) {
+              const willAutoIssue =
+                !manualNumber && !(existing.length > 0 && existing[0].delivery_note_no);
+              const prefix = extractMasterSequencePrefix(proc.request_id);
+              const preview = willAutoIssue
+                ? await previewNextNumbersTx(tx, {
+                    type: proc.type,
+                    amount: null,
+                    requestDate: cleanProcReqDate,
+                    departmentId: proc.department_id,
+                    explicitPrefix: prefix,
+                  })
+                : null;
+              const warningDetails: BackdateWarningDetails = {
+                step: 'RECEIVING',
+                requestedDate: cleanRecvDate,
+                latestDate: chrono.latestDate || cleanRecvDate,
+                latestNumber: chrono.latestNumber || null,
+                expectedDocumentNumber: willAutoIssue
+                  ? preview?.previewRequestId || null
+                  : manualNumber || existing[0]?.delivery_note_no || null,
+                fiscalYear: procFiscalYear,
+                issuesNumber: willAutoIssue,
+                recordType: proc.type,
+              };
+              return {
+                status: 'WARNING' as const,
+                message:
+                  chrono.message ||
+                  'วันที่ตรวจรับพัสดุย้อนหลังกว่ารายการล่าสุด ยืนยันการบันทึกย้อนหลังหรือไม่?',
+                warningDetails,
+              };
+            }
+            wasBackdatedOverride = true;
+            chronoLatestDate = chrono.latestDate || null;
+            chronoLatestNumber = chrono.latestNumber || null;
+          }
+        }
+
+        let finalNumber = manualNumber;
         if (!finalNumber) {
           if (existing.length > 0 && existing[0].delivery_note_no) {
             finalNumber = existing[0].delivery_note_no;
@@ -3017,12 +3416,59 @@ router.put(
         }
 
         return {
+          status: 'SAVED' as const,
           deliveryNoteNo: finalNumber,
           receiveDate: cleanRecvDate,
           oldNumber: existing[0]?.delivery_note_no || null,
-          oldDate: existing[0]?.receive_date ? normalizeDbDate(existing[0].receive_date) : null,
+          oldDate,
+          wasBackdatedOverride,
+          chronoLatestDate,
+          chronoLatestNumber,
         };
-      });
+      }, { operation: 'save_receiving' });
+
+      if (result.status === 'HARD_ERROR') {
+        res.status(400).json({
+          success: false,
+          message: result.message,
+        });
+        return;
+      }
+
+      if (result.status === 'WARNING') {
+        res.status(409).json({
+          success: false,
+          isWarning: true,
+          message: result.message,
+          warningDetails: result.warningDetails,
+        });
+        return;
+      }
+
+      const changes: AuditFieldChange[] = [
+        {
+          field: 'deliveryNoteNo',
+          label: 'เลขที่ผลพิจารณา/ตรวจรับ',
+          oldValue: result.oldNumber || '-',
+          newValue: result.deliveryNoteNo,
+        },
+        {
+          field: 'receiveDate',
+          label: 'วันที่ตรวจรับพัสดุ',
+          oldValue: result.oldDate || '-',
+          newValue: result.receiveDate,
+        },
+      ];
+      if (result.wasBackdatedOverride) {
+        changes.push({
+          field: 'backdatedOverride',
+          label: 'ยืนยันบันทึกย้อนหลัง',
+          oldValue: result.chronoLatestDate
+            ? `${result.chronoLatestNumber || '-'} (${result.chronoLatestDate})`
+            : '-',
+          newValue: `ยืนยันบันทึกวันที่ ${result.receiveDate}`,
+        });
+      }
 
       await writeAuditLog({
         userId: req.user!.id,
@@ -3030,27 +3476,17 @@ router.put(
         action: 'UPDATE',
         recordId: procurementId,
         requestId: proc.request_id,
-        details: `บันทึกผลตรวจรับพัสดุ เลขที่ ${result.deliveryNoteNo} ลงวันที่ ${result.receiveDate}`,
-        changes: [
-          {
-            field: 'deliveryNoteNo',
-            label: 'เลขที่ผลพิจารณา/ตรวจรับ',
-            oldValue: result.oldNumber || '-',
-            newValue: result.deliveryNoteNo,
-          },
-          {
-            field: 'receiveDate',
-            label: 'วันที่ตรวจรับพัสดุ',
-            oldValue: result.oldDate || '-',
-            newValue: result.receiveDate,
-          },
-        ],
+        details: `บันทึกผลตรวจรับพัสดุ เลขที่ ${result.deliveryNoteNo} ลงวันที่ ${result.receiveDate}${
+          result.wasBackdatedOverride ? ' · [ยืนยันบันทึกย้อนหลัง]' : ''
+        }`,
+        changes,
       });
 
       res.json({
         success: true,
         deliveryNoteNo: result.deliveryNoteNo,
         receiveDate: result.receiveDate,
+        fiscalYear: procFiscalYear,
       });
     } catch (err: any) {
       res.status(500).json({

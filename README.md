@@ -19,8 +19,8 @@
 | **Service Account** | `NT AUTHORITY\LocalService` (Least-Privilege) |
 | **Pinned Node.js Runtime** | `D:\WebApps\Procurement\Runtime\node-v22.23.5-win-x64\node.exe` |
 | **Installation Root** | `D:\WebApps\Procurement\` (`App\`, `Config\`, `Certs\`, `Logs\`, `Service\`, `Runtime\`, `Tools\`) |
-| **Easy Deployment Kit (Server)** | `D:\WebApps\Procurement\Tools\` (`BAT\`, `PowerShell\`, `Docs\`) |
-| **Backup Root** | `D:\Backups\Procurement\` (`Application\`, `Database\`, `Releases\`) |
+| **Easy Deployment Kit (Server)** | `D:\WebApps\Procurement\Tools\` (`BAT\`, `PowerShell\`, `docs\`) |
+| **Backup Root** | `D:\Backups\Procurement\` (`Application\`, `Database\`, `Releases\`, `FailedApps\`) |
 
 ---
 
@@ -30,21 +30,21 @@
 
 - **`/README.txt`** — คู่มือภาพรวมระบบ โครงสร้างโฟลเดอร์ และวิธีใช้งาน Easy Deployment Kit (TH/EN)
 - **`/BAT/`** — ไฟล์ `.bat` สำหรับผู้ดูแลระบบคลิกขวา **Run as administrator** (ใช้ Relative Path `%~dp0..\PowerShell\...` และส่งคืน `%ERRORLEVEL%`):
-  - `Install_Procurement.bat` — ติดตั้งหรือซ่อมแซมระบบและ Windows Service
-  - `Update_Procurement.bat` — อัปเดตระบบแบบ In-Place Update พร้อมสำรองข้อมูลก่อนอัปเดตและ Auto-Rollback เมื่อไม่ผ่าน Health Check
-  - `Rollback_Procurement.bat` — ย้อนกลับเฉพาะส่วน Application (`App`) ไปยัง Snapshot ล่าสุดที่ตรวจสอบแล้ว (ไม่ย้อนกลับฐานข้อมูลอัตโนมัติ)
-  - `Backup_Procurement.bat` — สำรองข้อมูล Application + Config + Database พร้อมไฟล์ `.sha256` และ `backup_manifest.json`
-  - `Check_Procurement.bat` — ตรวจสอบสุขภาพระบบแบบ Read-Only 100% (Service, Port `4102`, Certificate, Database, Thai UTF-8 `utf8mb4`, Health API)
+  - `Install_Procurement.bat` — ติดตั้งหรือซ่อมแซมระบบและ Windows Service (แยกขั้นตอน Build ด้วยบัญชีสิทธิ์ต่ำ)
+  - `Update_Procurement.bat` — อัปเดตระบบแบบ In-Place Update ด้วยบัญชีสิทธิ์ต่ำ พร้อมสำรองและตรวจสอบข้อมูลก่อนหยุดบริการ และ Auto-Rollback (ที่เก็บ Failed App และไม่ทับ Config ปัจจุบัน) เมื่อไม่ผ่าน Health Check
+  - `Rollback_Procurement.bat` — ย้อนกลับเฉพาะส่วน Application (`App`) ไปยังชุดสำรองข้อมูลที่ตรวจสอบแล้ว (เก็บ Failed App ไว้ตรวจสอบ รักษา `.env.production` ปัจจุบัน และไม่ย้อนกลับฐานข้อมูลอัตโนมัติ)
+  - `Backup_Procurement.bat` — จำกัดสิทธิ์ NTFS ACL ก่อนคัดลอก Secrets สำรองข้อมูล Application + `.git` + Config + `node_modules` พร้อมไฟล์ `.sha256` และ `backup_manifest.json`
+  - `Check_Procurement.bat` — ตรวจสอบสุขภาพระบบแบบ Read-Only 100% (Service, Port `4102`, Certificate, Database, Thai UTF-8 `utf8mb4`, Health API, Operation Lock)
   - `Restart_Procurement.bat` — รีสตาร์ทเฉพาะ Service `ProcurementStandalone` พร้อมตรวจ Health Check
   - `README.txt` — คู่มือการใช้งานไฟล์ `.bat` (TH/EN)
 - **`/PowerShell/`** — สคริปต์ PowerShell หลักที่ทำงานเบื้องหลัง (`Install.ps1`, `Update.ps1`, `Rollback.ps1`, `Backup.ps1`, `Check.ps1`, `Restart.ps1`, `Restore.ps1`, `Uninstall.ps1`, `README.txt`)
-- **`/Docs/`** และ **`/docs/`** — เอกสารคู่มือระบบ (`Docs/README.txt`, `Docs/EASY_DEPLOYMENT_KIT_GUIDE.md` และคู่มือสถาปัตยกรรม 14 ฉบับใน `/docs/`)
+- **`/docs/`** — โฟลเดอร์เอกสารคู่มือระบบ (`docs/README.txt`, `docs/EASY_DEPLOYMENT_KIT_GUIDE.md` และคู่มือสถาปัตยกรรม 14 ฉบับใน `/docs/`)
 
 ---
 
-## 3. สารบัญเอกสารคู่มือระบบฉบับสมบูรณ์ (`/docs/` & `/Docs/`)
+## 3. สารบัญเอกสารคู่มือระบบฉบับสมบูรณ์ (`/docs/`)
 
-- [00. คู่มือชุดเครื่องมือ SAM-DEV V1.3 Easy Deployment Kit](./Docs/EASY_DEPLOYMENT_KIT_GUIDE.md)
+- [00. คู่มือชุดเครื่องมือ SAM-DEV V1.3 Easy Deployment Kit](./docs/EASY_DEPLOYMENT_KIT_GUIDE.md)
 1. [01. สถาปัตยกรรมระบบ (System Architecture)](./docs/01_ARCHITECTURE.md)
 2. [02. คู่มือการติดตั้งบน Windows Server 2025 (Installation Guide)](./docs/02_INSTALLATION_WINDOWS_SERVER.md)
 3. [03. การกำหนดค่าสภาพแวดล้อม (Environment Configuration Guide)](./docs/03_ENV_CONFIGURATION.md)

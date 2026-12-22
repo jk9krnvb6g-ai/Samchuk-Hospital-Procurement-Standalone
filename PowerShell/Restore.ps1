@@ -2,18 +2,19 @@
 # Samchuk Hospital Procurement Standalone — Easy Deployment Kit (SAM-DEV V1.3)
 # File: PowerShell/Restore.ps1
 # Target OS: Windows Server 2025 Standard (10.2.0.23:4102)
+# Reference: Preserves PROCUREMENT_ENV_FILE at D:\WebApps\Procurement\Config\.env.production
 # =============================================================================
 #
-# มาตรฐาน SAM-DEV V1.3 (Restore):
+# มาตรฐาน SAM-DEV V1.3 (Restore / P0-02 Config Preservation):
 #   - คงความเข้ากันได้กับ V1.1/V1.2 Restore.ps1 โดยเรียกใช้กลไกย้อนกลับและตรวจสอบ
-#     ความสมบูรณ์จาก PowerShell/Rollback.ps1 (ตรวจสอบ SHA-256, ตรวจ DB Compatibility,
-#     สำรองสถานะก่อนกู้คืน, รักษา Config/.env.production ปัจจุบัน และไม่ทับฐานข้อมูลอัตโนมัติ)
+#     ความสมบูรณ์จาก PowerShell/Rollback.ps1
+#   - รักษา Config\.env.production, Database Target, Credentials, HTTPS Certificate
+#     และ Safety Flags ปัจจุบันเสมอ (ห้ามนำ .env.production เก่ามาทับ Config ปัจจุบัน)
 # =============================================================================
 
 param(
     [string]$BackupDirectory = "",
     [string]$TargetCommit    = "",
-    [switch]$RestoreConfig,
     [switch]$Force,
     [string]$ServiceName     = "ProcurementStandalone",
     [string]$InstallRoot     = "D:\WebApps\Procurement",
@@ -41,7 +42,6 @@ $rbArgs = @{
 }
 if ($BackupDirectory) { $rbArgs["BackupDirectory"] = $BackupDirectory }
 if ($TargetCommit)    { $rbArgs["TargetCommit"]    = $TargetCommit }
-if ($RestoreConfig)   { $rbArgs["RestoreConfig"]   = $true }
 if ($Force)           { $rbArgs["Force"]           = $true }
 
 & $rollbackScript @rbArgs

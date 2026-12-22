@@ -2892,8 +2892,10 @@ describe('Part 7: Procurement Category Dropdown & Categories API Verification (B
   });
 });
 
-describe('Part 8: SAM-DEV V1.3 Final Edition — Easy Deployment Kit & Bilingual Documentation Suite', () => {
-  it('verifies BAT/, PowerShell/, Docs/, and root README.txt / README.md exist and follow SAM-DEV V1.3 file organization', () => {
+describe('Part 8: SAM-DEV V1.3 Final Edition — Static Script & Docs Contract Checks (Live Windows Server 2025 Runtime NOT TESTED here)', () => {
+  it('verifies BAT/, PowerShell/, unified docs/ (without Docs/), and root README.txt / README.md exist cleanly', () => {
+    expect(fs.existsSync(path.join(process.cwd(), 'Docs'))).toBe(false);
+
     const requiredFiles = [
       'README.md',
       'README.txt',
@@ -2913,9 +2915,8 @@ describe('Part 8: SAM-DEV V1.3 Final Edition — Easy Deployment Kit & Bilingual
       'PowerShell/Restore.ps1',
       'PowerShell/Uninstall.ps1',
       'PowerShell/README.txt',
-      'Docs/README.txt',
-      'Docs/EASY_DEPLOYMENT_KIT_GUIDE.md',
       'docs/README.txt',
+      'docs/EASY_DEPLOYMENT_KIT_GUIDE.md',
     ];
 
     for (const relPath of requiredFiles) {
@@ -2925,12 +2926,10 @@ describe('Part 8: SAM-DEV V1.3 Final Edition — Easy Deployment Kit & Bilingual
       expect(stat.size).toBeGreaterThan(100);
     }
 
-    // Verify all bilingual README.txt files contain Thai first, then English
     const bilingualReadmes = [
       'README.txt',
       'BAT/README.txt',
       'PowerShell/README.txt',
-      'Docs/README.txt',
       'docs/README.txt',
     ];
 
@@ -2945,7 +2944,7 @@ describe('Part 8: SAM-DEV V1.3 Final Edition — Easy Deployment Kit & Bilingual
     }
   });
 
-  it('verifies all BAT/*.bat wrappers enforce relative paths (%~dp0..\\PowerShell\\...), quoted SCRIPT_PATH, Thai messages, and EXIT /B %EXIT_CODE%', () => {
+  it('verifies all BAT/*.bat wrappers enforce UTF-8, relative paths, quoted SCRIPT_PATH, and EXIT /B %EXIT_CODE%', () => {
     const batMappings: Array<{ bat: string; ps1: string }> = [
       { bat: 'BAT/Install_Procurement.bat', ps1: 'Install.ps1' },
       { bat: 'BAT/Update_Procurement.bat', ps1: 'Update.ps1' },
@@ -2967,74 +2966,604 @@ describe('Part 8: SAM-DEV V1.3 Final Edition — Easy Deployment Kit & Bilingual
     }
   });
 
-  it('verifies PowerShell/*.ps1 implement SAM-DEV V1.3 In-Place Update, Lock File, Read-Only Check, Verified Backup, App-Only Rollback, and Safety Prohibitions', () => {
+  it('verifies PowerShell/*.ps1 implement P0-01 Privilege Separation, P0-02 Config Preservation, P0-03 Safe Rollback, P0-04 Owner-Only Lock + FileShare::ReadWrite, and P1-02 Backup Verification', () => {
     const installPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Install.ps1'), 'utf8');
     const updatePs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Update.ps1'), 'utf8');
     const rollbackPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Rollback.ps1'), 'utf8');
     const backupPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Backup.ps1'), 'utf8');
     const checkPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Check.ps1'), 'utf8');
     const restartPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Restart.ps1'), 'utf8');
+    const uninstallPs1 = fs.readFileSync(path.join(process.cwd(), 'PowerShell/Uninstall.ps1'), 'utf8');
 
-    // 1. Install, Update, Rollback, and Restart enforce exclusive lock file (deployment-operation.lock)
-    for (const scriptContent of [installPs1, updatePs1, rollbackPs1, restartPs1]) {
+    // P0-04: Exclusive lock file, ownerId, and FileShare::ReadWrite reader across lock-aware scripts
+    for (const scriptContent of [installPs1, updatePs1, rollbackPs1, backupPs1, restartPs1, uninstallPs1, checkPs1]) {
       expect(scriptContent).toContain('deployment-operation.lock');
-      expect(scriptContent).toContain('[System.IO.FileMode]::CreateNew');
-    }
-
-    // No script contains destructive DB commands
-    for (const scriptContent of [installPs1, updatePs1, rollbackPs1, backupPs1, checkPs1, restartPs1]) {
+      expect(scriptContent).toContain('FileShare]::ReadWrite');
       expect(scriptContent).not.toContain('DROP DATABASE');
       expect(scriptContent).not.toContain('TRUNCATE TABLE');
     }
+    for (const scriptContent of [installPs1, updatePs1, rollbackPs1, restartPs1, uninstallPs1]) {
+      expect(scriptContent).toContain('[System.IO.FileMode]::CreateNew');
+      expect(scriptContent).toContain('ownerId');
+    }
+    expect(backupPs1).toContain('-ParentLockOwnerId');
+    expect(updatePs1).toContain('-ParentLockOwnerId');
+    expect(rollbackPs1).toContain('-ParentLockOwnerId');
 
-    // 2. Install.ps1 & Update.ps1 prohibit running npm under NT AUTHORITY\SYSTEM and pin Node runtime
+    // P0-01: Low-privilege build execution (NT AUTHORITY\NetworkService /RL LIMITED)
     for (const scriptContent of [installPs1, updatePs1]) {
-      expect(scriptContent).toContain('IsSystem');
-      expect(scriptContent).toContain('NT AUTHORITY\\SYSTEM');
+      expect(scriptContent).toContain('NT AUTHORITY\\NetworkService');
+      expect(scriptContent).toContain('/RL');
+      expect(scriptContent).toContain('LIMITED');
       expect(scriptContent).toContain('node-v22.23.5-win-x64');
       expect(scriptContent).toContain('NT AUTHORITY\\LocalService');
       expect(scriptContent).toContain('icacls.exe');
     }
 
-    // 3. Update.ps1 implements SAM-DEV V1.3 In-Place Update lessons (git fetch, git checkout --detach, npm ci --ignore-scripts, tsx check, auto-rollback)
+    // Update.ps1 contracts (In-Place Update + Safe Rollback on Failure)
     expect(updatePs1).toContain('Backup.ps1');
     expect(updatePs1).toContain('git fetch origin');
     expect(updatePs1).toContain('checkout --detach');
     expect(updatePs1).toContain('ci --ignore-scripts');
     expect(updatePs1).toContain('run lint');
     expect(updatePs1).toContain('run build');
-    expect(updatePs1).toContain('--import tsx -e');
+    expect(updatePs1).toContain('--import tsx');
     expect(updatePs1).toContain('Invoke-AutomaticAppRollback');
-    expect(updatePs1).toContain('check-health.ps1');
+    expect(updatePs1).toContain('FailedApp_');
     expect(updatePs1).not.toMatch(/git\s+reset\s+--hard/i);
 
-    // 4. Rollback.ps1 restores only Application from verified backup without automatic DB rollback
+    // P0-02 & P0-03: Rollback.ps1 never restores .env.production and archives failed App first
     expect(rollbackPs1).toContain('backup_manifest.json');
     expect(rollbackPs1).toContain('release_metadata.json');
     expect(rollbackPs1).toContain('ไม่ย้อนกลับฐานข้อมูล');
+    expect(rollbackPs1).toContain('FailedApp_');
     expect(rollbackPs1).toContain('db-schema-audit.ts');
-    expect(rollbackPs1).toContain('check-health.ps1');
+    expect(rollbackPs1).not.toContain('RestoreConfig');
 
-    // 5. Backup.ps1 verifies SHA-256 hashes, backup_manifest.json, runtime tsx import, and NTFS ACL protection
+    // P1-02: Backup.ps1 verifies SHA-256 hashes, backup_manifest.json, dist assets, tsx runtime, and ACL
     expect(backupPs1).toContain('Get-FileHash');
     expect(backupPs1).toContain('backup_manifest.json');
     expect(backupPs1).toContain('release_metadata.json');
-    expect(backupPs1).toContain('--import tsx -e');
+    expect(backupPs1).toContain('dist\\index.html');
     expect(backupPs1).toContain('icacls.exe');
 
-    // 6. Check.ps1 is 100% Read-Only, checks Service, Port 4102, Cert, DB Target, Health APIs, and masks secrets
+    // Check.ps1 is 100% Read-Only, verifies SAN/Subject & Health APIs, and masks secrets
     expect(checkPs1).toContain('Read-Only');
     expect(checkPs1).toContain('ProcurementStandalone');
     expect(checkPs1).toContain('4102');
-    expect(checkPs1).toContain('check-certificate.ps1');
-    expect(checkPs1).toContain('check-health.ps1');
+    expect(checkPs1).toContain('2.5.29.17');
     expect(checkPs1).toContain('Mask-SensitiveLogLine');
     expect(checkPs1).not.toContain('Stop-Service');
     expect(checkPs1).not.toContain('Restart-Service');
 
-    // 7. Built-in web system update remains disabled by default (BUILTIN_SYSTEM_UPDATE_ENABLED=false)
     const envExample = fs.readFileSync(path.join(process.cwd(), '.env.example'), 'utf8');
     expect(envExample).toContain('BUILTIN_SYSTEM_UPDATE_ENABLED=false');
   });
 });
 
+describe('Part 9: Global Backdated Record Support (PO / HO / OTHER, Steps 1–3, All Departments & Fiscal Years)', () => {
+  let app: Express;
+  let adminToken: string;
+  let userToken: string;
+  let dept2UserToken: string;
+  let dept2Id: string;
+
+  beforeAll(async () => {
+    await resetTestDatabase(':memory:');
+    app = await createApp({ skipVite: true });
+
+    const adminLogin = await request(app)
+      .post('/api/Procurement/auth/login')
+      .send({ username: 'admin', password: process.env.INITIAL_ADMIN_PASSWORD || 'Samchuk@2570' });
+    expect(adminLogin.status).toBe(200);
+    adminToken = adminLogin.body.token;
+
+    const userLogin = await request(app)
+      .post('/api/Procurement/auth/login')
+      .send({ username: 'officer', password: 'Officer@2570' });
+    expect(userLogin.status).toBe(200);
+    userToken = userLogin.body.token;
+
+    // Look up a second department for cross-department & RBAC tests
+    const deptsRes = await request(app)
+      .get('/api/Procurement/departments')
+      .set('Authorization', `Bearer ${adminToken}`);
+    const deptList = Array.isArray(deptsRes.body) ? deptsRes.body : deptsRes.body.items || [];
+    const otherDept = deptList.find((d: any) => d.id !== 'dept_1');
+    dept2Id = otherDept.id;
+
+    // Create a user in dept2
+    const createU2 = await request(app)
+      .post('/api/Procurement/users')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        username: 'user_dept2_backdate',
+        password: 'Password@2026!',
+        name: 'เจ้าหน้าที่ฝ่ายอื่น',
+        email: 'dept2@samchuk.local',
+        role: 'USER',
+        departmentId: dept2Id,
+      });
+    expect(createU2.status).toBe(201);
+
+    const loginU2 = await request(app)
+      .post('/api/Procurement/auth/login')
+      .send({ username: 'user_dept2_backdate', password: 'Password@2026!' });
+    expect(loginU2.status).toBe(200);
+    dept2UserToken = loginU2.body.token;
+  });
+
+  it('supports backdated create across PO, HO, and OTHER (valued, null, and 0.00 Baht), emits 409 warningDetails, preserves numbers on cancel, and succeeds on force=true with audit logs', async () => {
+    const types = [
+      { type: RecordType.PURCHASE, amount: 15000, label: 'PO' },
+      { type: RecordType.HIRING, amount: 22000, label: 'HO' },
+      { type: RecordType.OTHER, amount: null, label: 'OTHER-null' },
+      { type: RecordType.PURCHASE, amount: 0, label: 'PO-zero' },
+      { type: RecordType.HIRING, amount: null, label: 'HO-null' },
+    ];
+
+    // First create latest chronological baseline records on 2026-11-25 in dept_1
+    const basePo = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        requestDate: '2026-11-25',
+        category: 'วัสดุสำนักงาน',
+        itemCount: 1,
+        amount: 9000,
+        company: 'Baseline PO',
+        type: RecordType.PURCHASE,
+        departmentId: 'dept_1',
+      });
+    expect(basePo.status).toBe(201);
+
+    const baseHo = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        requestDate: '2026-11-25',
+        category: 'จ้างเหมาบริการ',
+        itemCount: 1,
+        amount: 12000,
+        company: 'Baseline HO',
+        type: RecordType.HIRING,
+        departmentId: 'dept_1',
+      });
+    expect(baseHo.status).toBe(201);
+
+    const baseOther = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        requestDate: '2026-11-25',
+        category: 'วัสดุการแพทย์',
+        itemCount: 1,
+        amount: null,
+        company: 'Baseline OTHER',
+        type: RecordType.OTHER,
+        departmentId: 'dept_1',
+      });
+    expect(baseOther.status).toBe(201);
+
+    for (const tc of types) {
+      // Attempt backdated save (2026-11-10 < 2026-11-25) without force
+      const warnRes = await request(app)
+        .post('/api/Procurement/procurements')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          requestDate: '2026-11-10',
+          category: 'วัสดุสำนักงาน',
+          itemCount: 1,
+          amount: tc.amount,
+          company: `Backdated ${tc.label}`,
+          type: tc.type,
+          departmentId: 'dept_1',
+        });
+
+      expect(warnRes.status).toBe(409);
+      expect(warnRes.body.isWarning).toBe(true);
+      expect(warnRes.body.warningDetails).toBeTruthy();
+      expect(warnRes.body.warningDetails.step).toBe('PROCUREMENT_CREATE');
+      expect(warnRes.body.warningDetails.requestedDate).toBe('2026-11-10');
+      expect(warnRes.body.warningDetails.latestDate).toBe('2026-11-25');
+      expect(warnRes.body.warningDetails.expectedRequestId).toBeTruthy();
+      expect(warnRes.body.warningDetails.fiscalYear).toBe(2570);
+
+      // Confirm with force: true
+      const forceRes = await request(app)
+        .post('/api/Procurement/procurements')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          requestDate: '2026-11-10',
+          category: 'วัสดุสำนักงาน',
+          itemCount: 1,
+          amount: tc.amount,
+          company: `Backdated ${tc.label}`,
+          type: tc.type,
+          departmentId: 'dept_1',
+          force: true,
+        });
+
+      expect(forceRes.status).toBe(201);
+      expect(forceRes.body.requestId).toBeTruthy();
+      expect(forceRes.body.fiscalYear).toBe(2570);
+    }
+
+    // Existing baseline records must remain completely unchanged
+    const afterPo = await request(app)
+      .get(`/api/Procurement/procurements/${basePo.body.id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(afterPo.body.record.requestId).toBe(basePo.body.requestId);
+    expect(afterPo.body.record.officialNumber).toBe(basePo.body.officialNumber);
+
+    // Audit log must record confirmed backdated creation
+    const logs = await dbQuery(
+      `SELECT * FROM audit_logs WHERE details LIKE '%ยืนยันบันทึกย้อนหลัง%'`
+    );
+    expect(logs.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it('enforces backdated warning and force confirmation on PATCH (Edit) across PO/HO/OTHER without renumbering existing records', async () => {
+    const recRes = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        requestDate: '2026-11-26',
+        category: 'วัสดุสำนักงาน',
+        itemCount: 2,
+        amount: 5000,
+        company: 'Edit Chronology Co.',
+        type: RecordType.PURCHASE,
+        departmentId: 'dept_1',
+      });
+    expect(recRes.status).toBe(201);
+
+    // Edit date backwards to 2026-11-05 without force -> 409 Soft Warning
+    const editWarn = await request(app)
+      .patch(`/api/Procurement/procurements/${recRes.body.id}`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        requestDate: '2026-11-05',
+      });
+    expect(editWarn.status).toBe(409);
+    expect(editWarn.body.isWarning).toBe(true);
+    expect(editWarn.body.warningDetails.step).toBe('PROCUREMENT_EDIT');
+    expect(editWarn.body.warningDetails.issuesNumber).toBe(false);
+
+    // Verify record was NOT updated yet (simulates clicking "กลับไปแก้ไข")
+    const beforeConfirm = await request(app)
+      .get(`/api/Procurement/procurements/${recRes.body.id}`)
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(beforeConfirm.body.record.requestDate).toBe('2026-11-26');
+
+    // Confirm edit backdate with force: true
+    const editConfirm = await request(app)
+      .patch(`/api/Procurement/procurements/${recRes.body.id}`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        requestDate: '2026-11-05',
+        force: true,
+      });
+    expect(editConfirm.status).toBe(200);
+    expect(editConfirm.body.requestId).toBe(recRes.body.requestId);
+    expect(editConfirm.body.officialNumber).toBe(recRes.body.officialNumber);
+
+    const afterConfirm = await request(app)
+      .get(`/api/Procurement/procurements/${recRes.body.id}`)
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(afterConfirm.body.record.requestDate).toBe('2026-11-05');
+  });
+
+  it('supports backdated Step 2 (Consideration) and Step 3 (Receiving) across registries with confirmation warning and audit log', async () => {
+    // Record A: later dates
+    const recA = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        requestDate: '2026-11-20',
+        category: 'จ้างเหมาบริการ',
+        itemCount: 1,
+        amount: 14000,
+        company: 'Step Chronology A',
+        type: RecordType.HIRING,
+        departmentId: 'dept_1',
+        force: true,
+      });
+    expect(recA.status).toBe(201);
+
+    const consA = await request(app)
+      .put(`/api/Procurement/procurements/${recA.body.id}/consideration`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ considerationDate: '2026-11-27' });
+    expect(consA.status).toBe(200);
+
+    const recvA = await request(app)
+      .put(`/api/Procurement/procurements/${recA.body.id}/receiving`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ receiveDate: '2026-11-28' });
+    expect(recvA.status).toBe(200);
+
+    // Record B: earlier request date 2026-11-01 -> Step 2 (2026-11-03) and Step 3 (2026-11-04) are valid vs recB.requestDate, but backdated vs A's 27/28!
+    const recB = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        requestDate: '2026-11-01',
+        category: 'จ้างเหมาบริการ',
+        itemCount: 1,
+        amount: 8000,
+        company: 'Step Chronology B',
+        type: RecordType.HIRING,
+        departmentId: 'dept_1',
+        force: true,
+      });
+    expect(recB.status).toBe(201);
+
+    const consBWarn = await request(app)
+      .put(`/api/Procurement/procurements/${recB.body.id}/consideration`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ considerationDate: '2026-11-03' });
+    expect(consBWarn.status).toBe(409);
+    expect(consBWarn.body.isWarning).toBe(true);
+    expect(consBWarn.body.warningDetails.step).toBe('CONSIDERATION');
+    expect(consBWarn.body.warningDetails.latestDate).toBe('2026-11-27');
+
+    const consBForce = await request(app)
+      .put(`/api/Procurement/procurements/${recB.body.id}/consideration`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ considerationDate: '2026-11-03', force: true });
+    expect(consBForce.status).toBe(200);
+    expect(consBForce.body.considerationDate).toBe('2026-11-03');
+    expect(consBForce.body.considerationNumber).not.toBe(consA.body.considerationNumber);
+
+    const recvBWarn = await request(app)
+      .put(`/api/Procurement/procurements/${recB.body.id}/receiving`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ receiveDate: '2026-11-04' });
+    expect(recvBWarn.status).toBe(409);
+    expect(recvBWarn.body.isWarning).toBe(true);
+    expect(recvBWarn.body.warningDetails.step).toBe('RECEIVING');
+    expect(recvBWarn.body.warningDetails.latestDate).toBe('2026-11-28');
+
+    const recvBForce = await request(app)
+      .put(`/api/Procurement/procurements/${recB.body.id}/receiving`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ receiveDate: '2026-11-04', force: true });
+    expect(recvBForce.status).toBe(200);
+    expect(recvBForce.body.receiveDate).toBe('2026-11-04');
+    expect(recvBForce.body.deliveryNoteNo).not.toBe(recvA.body.deliveryNoteNo);
+  });
+
+  it('handles cross-month, cross-calendar-year (Dec <-> Jan), cross-fiscal-year (Sep 30 vs Oct 1), and cross-department isolation cleanly', async () => {
+    // 1. Cross-calendar-year within FY 2570: 2027-01-15 vs backdated 2026-12-20
+    const janRes = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${dept2UserToken}`)
+      .send({
+        requestDate: '2027-01-15',
+        category: 'วัสดุคอมพิวเตอร์',
+        itemCount: 1,
+        amount: 3000,
+        company: 'Jan 2027 Co.',
+        type: RecordType.PURCHASE,
+        departmentId: dept2Id,
+      });
+    expect(janRes.status).toBe(201);
+    expect(janRes.body.fiscalYear).toBe(2570);
+
+    const decWarn = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${dept2UserToken}`)
+      .send({
+        requestDate: '2026-12-20',
+        category: 'วัสดุคอมพิวเตอร์',
+        itemCount: 1,
+        amount: 2500,
+        company: 'Dec 2026 Co.',
+        type: RecordType.PURCHASE,
+        departmentId: dept2Id,
+      });
+    expect(decWarn.status).toBe(409);
+    expect(decWarn.body.warningDetails.fiscalYear).toBe(2570);
+
+    const decOk = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${dept2UserToken}`)
+      .send({
+        requestDate: '2026-12-20',
+        category: 'วัสดุคอมพิวเตอร์',
+        itemCount: 1,
+        amount: 2500,
+        company: 'Dec 2026 Co.',
+        type: RecordType.PURCHASE,
+        departmentId: dept2Id,
+        force: true,
+      });
+    expect(decOk.status).toBe(201);
+    expect(decOk.body.fiscalYear).toBe(2570);
+
+    // 2. Cross-fiscal-year: 2026-09-25 belongs to FY 2569 and MUST NOT collide with FY 2570!
+    const fy2569Res = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${dept2UserToken}`)
+      .send({
+        requestDate: '2026-09-25',
+        category: 'วัสดุคอมพิวเตอร์',
+        itemCount: 1,
+        amount: 4200,
+        company: 'FY 2569 Backdated',
+        type: RecordType.PURCHASE,
+        departmentId: dept2Id,
+      });
+    expect(fy2569Res.status).toBe(201);
+    expect(fy2569Res.body.fiscalYear).toBe(2569);
+    expect(fy2569Res.body.officialNumber).toContain('/2569');
+  });
+
+  it('prevents duplicate sequential numbers during concurrent confirmed backdated submissions', async () => {
+    const concurrentReqs = Array.from({ length: 5 }, (_, idx) =>
+      request(app)
+        .post('/api/Procurement/procurements')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          requestDate: '2026-10-15',
+          category: 'วัสดุสำนักงาน',
+          itemCount: 1,
+          amount: 1000 + idx,
+          company: `Concurrent Backdate ${idx}`,
+          type: RecordType.PURCHASE,
+          departmentId: 'dept_1',
+          force: true,
+        })
+    );
+
+    const results = await Promise.all(concurrentReqs);
+    for (const r of results) {
+      expect(r.status).toBe(201);
+    }
+
+    const reqIds = results.map((r) => r.body.requestId);
+    const offNums = results.map((r) => r.body.officialNumber);
+    expect(new Set(reqIds).size).toBe(5);
+    expect(new Set(offNums).size).toBe(5);
+  });
+
+  it('NEVER lets force=true bypass Hard Validation rules (invalid date, step chronology violation, locked record, RBAC cross-dept)', async () => {
+    const recRes = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        requestDate: '2026-11-15',
+        category: 'วัสดุสำนักงาน',
+        itemCount: 1,
+        amount: 6000,
+        company: 'Hard Validation Guard',
+        type: RecordType.PURCHASE,
+        departmentId: 'dept_1',
+        force: true,
+      });
+    expect(recRes.status).toBe(201);
+    const recId = recRes.body.id;
+
+    // 1. Invalid ISO calendar date + force: true -> 400
+    const badDateRes = await request(app)
+      .post('/api/Procurement/procurements')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        requestDate: '2026-02-30',
+        category: 'วัสดุสำนักงาน',
+        itemCount: 1,
+        amount: 5000,
+        type: RecordType.PURCHASE,
+        departmentId: 'dept_1',
+        force: true,
+      });
+    expect(badDateRes.status).toBe(400);
+
+    // 2. Consideration date < requestDate even with force: true -> 400
+    const consBeforeReq = await request(app)
+      .put(`/api/Procurement/procurements/${recId}/consideration`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        considerationDate: '2026-11-10',
+        force: true,
+      });
+    expect(consBeforeReq.status).toBe(400);
+
+    // Save valid consideration 2026-11-18
+    const consOk = await request(app)
+      .put(`/api/Procurement/procurements/${recId}/consideration`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        considerationDate: '2026-11-18',
+        force: true,
+      });
+    expect(consOk.status).toBe(200);
+
+    // 3. Receiving date < considerationDate even with force: true -> 400
+    const recvBeforeCons = await request(app)
+      .put(`/api/Procurement/procurements/${recId}/receiving`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        receiveDate: '2026-11-17',
+        force: true,
+      });
+    expect(recvBeforeCons.status).toBe(400);
+
+    // Save valid receiving 2026-11-20
+    const recvOk = await request(app)
+      .put(`/api/Procurement/procurements/${recId}/receiving`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        receiveDate: '2026-11-20',
+        force: true,
+      });
+    expect(recvOk.status).toBe(200);
+
+    // 4. Editing considerationDate > receiveDate even with force: true -> 400
+    const consAfterRecv = await request(app)
+      .put(`/api/Procurement/procurements/${recId}/consideration`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        considerationDate: '2026-11-25',
+        force: true,
+      });
+    expect(consAfterRecv.status).toBe(400);
+
+    // 5. Editing requestDate > considerationDate even with force: true -> 400
+    const reqAfterCons = await request(app)
+      .patch(`/api/Procurement/procurements/${recId}`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({
+        requestDate: '2026-11-19',
+        force: true,
+      });
+    expect(reqAfterCons.status).toBe(400);
+
+    // 6. Cross-department USER cannot edit Step 2/Step 3 even with force: true -> 403
+    const crossDeptCons = await request(app)
+      .put(`/api/Procurement/procurements/${recId}/consideration`)
+      .set('Authorization', `Bearer ${dept2UserToken}`)
+      .send({
+        considerationDate: '2026-11-18',
+        force: true,
+      });
+    expect(crossDeptCons.status).toBe(403);
+
+    // 7. Lock record & verify USER cannot bypass lock even with force: true -> 403
+    const lockRes = await request(app)
+      .post(`/api/Procurement/procurements/${recId}/lock`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ isLocked: true, reason: 'Hard validation lock check' });
+    expect(lockRes.status).toBe(200);
+
+    const lockedPatch = await request(app)
+      .patch(`/api/Procurement/procurements/${recId}`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ remarks: 'Cannot bypass lock', force: true });
+    expect(lockedPatch.status).toBe(403);
+
+    const lockedCons = await request(app)
+      .put(`/api/Procurement/procurements/${recId}/consideration`)
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ considerationDate: '2026-11-18', force: true });
+    expect(lockedCons.status).toBe(403);
+  });
+
+  it('verifies Frontend ProcurementRegistryView contract handles ApiError.data.isWarning, submitLockRef, inline errors, and Backdated Confirmation Modal buttons cleanly', () => {
+    const uiCode = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/ProcurementRegistryView.tsx'),
+      'utf8'
+    );
+
+    expect(uiCode).toContain('const payload = err?.data || err;');
+    expect(uiCode).toContain('submitLockRef');
+    expect(uiCode).toContain('formError');
+    expect(uiCode).toContain('docModalError');
+    expect(uiCode).toContain('ยืนยันการบันทึกข้อมูลลงวันที่ย้อนหลัง');
+    expect(uiCode).toContain('กลับไปแก้ไข');
+    expect(uiCode).toContain('ยืนยันบันทึกย้อนหลัง');
+    expect(uiCode).toContain("target: 'MAIN_FORM'");
+    expect(uiCode).toContain("target: 'LINKED_DOC'");
+  });
+});

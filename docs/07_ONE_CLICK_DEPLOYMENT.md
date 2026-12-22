@@ -28,16 +28,16 @@
 
 ## 2. ชุดเครื่องมือมาตรฐาน SAM-DEV V1.3 Easy Deployment Kit (`BAT/` & `PowerShell/`)
 
-ตามมาตรฐาน **SAM-DEV V1.3 FINAL EDITION** ระบบได้จัดเตรียมชุดเครื่องมือติดตั้ง อัปเดต ย้อนกลับ สำรองข้อมูล และตรวจสอบสถานะไว้ในโฟลเดอร์ `BAT\`, `PowerShell\` และ `Docs\` ซึ่งจะถูกคัดลอกไปเก็บไว้นอกโฟลเดอร์ `App` ที่ `D:\WebApps\Procurement\Tools\`:
+ตามมาตรฐาน **SAM-DEV V1.3 FINAL EDITION** ระบบได้จัดเตรียมชุดเครื่องมือติดตั้ง อัปเดต ย้อนกลับ สำรองข้อมูล และตรวจสอบสถานะไว้ในโฟลเดอร์ `BAT\`, `PowerShell\` และ `docs\` ซึ่งจะถูกคัดลอกไปเก็บไว้นอกโฟลเดอร์ `App` ที่ `D:\WebApps\Procurement\Tools\`:
 
 - `D:\WebApps\Procurement\Tools\BAT\Install_Procurement.bat` -> เรียก `..\PowerShell\Install.ps1`
-- `D:\WebApps\Procurement\Tools\BAT\Update_Procurement.bat` -> เรียก `..\PowerShell\Update.ps1` (อัปเดตแบบ In-Place Update `git fetch` + `git checkout --detach` + `npm ci --ignore-scripts` + `npm run build` + `tsx` check + `icacls` `NT AUTHORITY\LocalService` + Auto-Rollback)
-- `D:\WebApps\Procurement\Tools\BAT\Rollback_Procurement.bat` -> เรียก `..\PowerShell\Rollback.ps1` (ย้อนกลับเฉพาะ Application Snapshot ล่าสุดโดยไม่ย้อนกลับฐานข้อมูลอัตโนมัติ)
-- `D:\WebApps\Procurement\Tools\BAT\Backup_Procurement.bat` -> เรียก `..\PowerShell\Backup.ps1`
+- `D:\WebApps\Procurement\Tools\BAT\Update_Procurement.bat` -> เรียก `..\PowerShell\Update.ps1` (อัปเดตแบบ In-Place Update `git fetch` + `git checkout --detach` + Low-Privilege `npm ci --ignore-scripts` & `npm run build` + `tsx` check + `icacls` `NT AUTHORITY\LocalService` + Auto-Rollback ที่เก็บ Failed App และไม่ทับ Config ปัจจุบัน)
+- `D:\WebApps\Procurement\Tools\BAT\Rollback_Procurement.bat` -> เรียก `..\PowerShell\Rollback.ps1` (ตรวจสอบ Backup ก่อนหยุดบริการ เก็บ Failed App ไว้ตรวจสอบ ย้อนกลับเฉพาะ Application โดยไม่ทับ `.env.production` และไม่ย้อนกลับฐานข้อมูลอัตโนมัติ)
+- `D:\WebApps\Procurement\Tools\BAT\Backup_Procurement.bat` -> เรียก `..\PowerShell\Backup.ps1` (จำกัด ACL ก่อนคัดลอก Secrets และตรวจความสมบูรณ์ของ App, `.git`, Config และ `node_modules`)
 - `D:\WebApps\Procurement\Tools\BAT\Check_Procurement.bat` -> เรียก `..\PowerShell\Check.ps1` (Read-Only 100%)
 - `D:\WebApps\Procurement\Tools\BAT\Restart_Procurement.bat` -> เรียก `..\PowerShell\Restart.ps1`
 
-ดูรายละเอียดฉบับเต็มได้ที่ `Docs/EASY_DEPLOYMENT_KIT_GUIDE.md` และ `README.txt`
+ดูรายละเอียดฉบับเต็มได้ที่ `docs/EASY_DEPLOYMENT_KIT_GUIDE.md` และ `README.txt`
 
 ---
 

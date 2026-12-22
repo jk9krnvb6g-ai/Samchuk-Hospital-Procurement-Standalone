@@ -2,13 +2,12 @@
 # Samchuk Hospital Procurement Standalone — Standard Restore Script (SAM-DEV V1.3)
 # File: Restore.ps1 (Root Compatibility Entry Point -> PowerShell\Restore.ps1)
 # Target OS: Windows Server 2025 Standard (10.2.0.23:4102)
-# Reference: Uses PROCUREMENT_ENV_FILE from D:\WebApps\Procurement\Config\.env.production
+# Reference: Preserves PROCUREMENT_ENV_FILE at D:\WebApps\Procurement\Config\.env.production
 # =============================================================================
 
 param(
     [string]$BackupDirectory = "",
     [string]$TargetCommit    = "",
-    [switch]$RestoreConfig,
     [switch]$Force,
     [string]$ServiceName     = "ProcurementStandalone",
     [string]$InstallRoot     = "D:\WebApps\Procurement",
@@ -35,7 +34,6 @@ $forwardArgs = @{
 }
 if ($BackupDirectory) { $forwardArgs["BackupDirectory"] = $BackupDirectory }
 if ($TargetCommit)    { $forwardArgs["TargetCommit"]    = $TargetCommit }
-if ($RestoreConfig)   { $forwardArgs["RestoreConfig"]   = $true }
 if ($Force)           { $forwardArgs["Force"]           = $true }
 
 & $kitScript @forwardArgs

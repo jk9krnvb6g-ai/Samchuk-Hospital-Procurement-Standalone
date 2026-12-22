@@ -1,15 +1,16 @@
 # =============================================================================
 # Samchuk Hospital Procurement Standalone — Standard Backup Script (SAM-DEV V1.3)
 # File: Backup.ps1 (Root Compatibility Entry Point -> PowerShell\Backup.ps1)
-# Target OS: Windows Server 2025 Standard (10.2.0.23)
+# Target OS: Windows Server 2025 Standard (10.2.0.23:4102)
 # =============================================================================
 
 param(
-    [string]$ServiceName    = "ProcurementStandalone",
-    [string]$InstallRoot    = "D:\WebApps\Procurement",
-    [string]$BackupRoot     = "D:\Backups\Procurement",
-    [int]$Port              = 4102,
-    [string]$NodeRuntimeExe = "D:\WebApps\Procurement\Runtime\node-v22.23.5-win-x64\node.exe",
+    [string]$ServiceName       = "ProcurementStandalone",
+    [string]$InstallRoot       = "D:\WebApps\Procurement",
+    [string]$BackupRoot        = "D:\Backups\Procurement",
+    [int]$Port                 = 4102,
+    [string]$NodeRuntimeExe    = "D:\WebApps\Procurement\Runtime\node-v22.23.5-win-x64\node.exe",
+    [string]$ParentLockOwnerId = "",
     [switch]$PassThruPath
 )
 
@@ -27,7 +28,12 @@ $forwardArgs = @{
     Port           = $Port
     NodeRuntimeExe = $NodeRuntimeExe
 }
-if ($PassThruPath) { $forwardArgs["PassThruPath"] = $true }
+if ($ParentLockOwnerId) {
+    $forwardArgs["ParentLockOwnerId"] = $ParentLockOwnerId
+}
+if ($PassThruPath) {
+    $forwardArgs["PassThruPath"] = $true
+}
 
 & $kitScript @forwardArgs
 if ($LASTEXITCODE -ne 0) {

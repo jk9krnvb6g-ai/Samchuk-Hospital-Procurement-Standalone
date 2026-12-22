@@ -6,7 +6,7 @@
  * Menus 3, 4, 5: Core Procurement Registry View (PO / HO / OTHER — Enterprise Design System)
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Building,
@@ -40,6 +40,7 @@ import {
   thaiBahtText,
 } from '../shared/numbering';
 import {
+  BackdateWarningDetails,
   Department,
   ProcurementCategory,
   ProcurementRecord,
@@ -201,11 +202,32 @@ export const ProcurementRegistryView: React.FC<Props> = ({
     previewRequestId: string;
     previewOfficialNumber: string | null;
   } | null>(null);
-  const [chronologyWarningModal, setChronologyWarningModal] = useState<
-    string | null
-  >(null);
+  const [chronologyWarningModal, setChronologyWarningModal] = useState<{
+    target: 'MAIN_FORM' | 'LINKED_DOC';
+    message: string;
+    details?: BackdateWarningDetails;
+  } | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [docModalError, setDocModalError] = useState<string | null>(null);
   const [categoryError, setCategoryError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const submitLockRef = useRef(false);
+
+  const fiscalYearOptions = useMemo(() => {
+    const currentFy = getFiscalYear();
+    const yearSet = new Set<number>([
+      currentFy + 1,
+      currentFy,
+      currentFy - 1,
+      currentFy - 2,
+      currentFy - 3,
+    ]);
+    if (initialFiscalYear) yearSet.add(initialFiscalYear);
+    if (fiscalYear !== 'ALL' && /^\d{4}$/.test(fiscalYear)) {
+      yearSet.add(Number(fiscalYear));
+    }
+    return Array.from(yearSet).sort((a, b) => b - a);
+  }, [initialFiscalYear, fiscalYear]);
 
   const categoryDropdown = useMemo(
     () => buildProcurementCategoryOptions(categories, editingRecord?.category),
@@ -219,6 +241,33 @@ export const ProcurementRegistryView: React.FC<Props> = ({
     date: string;
     number: string;
   } | null>(null);
+
+  const openLinkedDocModal = (
+    mode: 'CONSIDERATION' | 'RECEIVING',
+    record: ProcurementRecord
+  ) => {
+    setDocModalError(null);
+    setChronologyWarningModal(null);
+    if (mode === 'CONSIDERATION') {
+      setDocModal({
+        mode,
+        record,
+        date:
+          record.consideration?.considerationDate ||
+          new Date().toISOString().split('T')[0],
+        number: record.consideration?.considerationNumber || '',
+      });
+    } else {
+      setDocModal({
+        mode,
+        record,
+        date:
+          record.receiving?.receiveDate ||
+          new Date().toISOString().split('T')[0],
+        number: record.receiving?.deliveryNoteNo || '',
+      });
+    }
+  };
 
   // Lock / Unlock Modal
   const [lockModal, setLockModal] = useState<{
@@ -554,6 +603,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
       deliveryNoteNo: '',
     });
     setCategoryError(null);
+    setFormError(null);
     setShowConfirmSave(false);
     setChronologyWarningModal(null);
     setIsFormDirty(false);
@@ -590,6 +640,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
       deliveryNoteNo: rec.receiving?.deliveryNoteNo || '',
     });
     setCategoryError(null);
+    setFormError(null);
     setShowConfirmSave(false);
     setChronologyWarningModal(null);
     setIsFormDirty(false);
@@ -606,14 +657,24 @@ export const ProcurementRegistryView: React.FC<Props> = ({
   };
 
   const submitForm = async (forceSave = false) => {
+    if (submitLockRef.current) return;
+
+    if (!formData.requestDate || !formData.requestDate.trim()) {
+      setShowConfirmSave(false);
+      setFormError('กรุณาระบุวันที่คำขอ');
+      return;
+    }
+
     if (!formData.category || !formData.category.trim()) {
       setShowConfirmSave(false);
       setCategoryError('กรุณาเลือกหมวดพัสดุ');
       return;
     }
 
+    submitLockRef.current = true;
     setSaving(true);
     setError(null);
+    setFormError(null);
     setCategoryError(null);
 
     let finalAmount: number | null = null;
@@ -630,8 +691,12 @@ export const ProcurementRegistryView: React.FC<Props> = ({
     }
 
     try {
+      let savedFiscalYear: number | undefined;
       if (editingRecord) {
-        await apiRequest(`/procurements/${editingRecord.id}`, {
+        const res = await apiRequest<{
+          success: boolean;
+          fiscalYear?: number;
+        }>(`/procurements/${editingRecord.id}`, {
           method: 'PATCH',
           body: JSON.stringify({
             requestDate: formData.requestDate,
@@ -641,10 +706,15 @@ export const ProcurementRegistryView: React.FC<Props> = ({
             company: formData.company,
             remarks: formData.remarks,
             departmentId: formData.departmentId,
+            force: forceSave,
           }),
         });
+        savedFiscalYear = res.fiscalYear;
       } else {
-        await apiRequest('/procurements', {
+        const res = await apiRequest<{
+          success: boolean;
+          fiscalYear?: number;
+        }>('/procurements', {
           method: 'POST',
           body: JSON.stringify({
             requestDate: formData.requestDate,
@@ -662,30 +732,54 @@ export const ProcurementRegistryView: React.FC<Props> = ({
             force: forceSave,
           }),
         });
+        savedFiscalYear = res.fiscalYear;
       }
 
       setIsFormOpen(false);
       setShowConfirmSave(false);
       setChronologyWarningModal(null);
-      await fetchRecords();
+      setFormError(null);
+      if (
+        savedFiscalYear &&
+        fiscalYear !== 'ALL' &&
+        String(savedFiscalYear) !== fiscalYear
+      ) {
+        setFiscalYear(String(savedFiscalYear));
+      } else {
+        await fetchRecords();
+      }
       onDataChanged?.();
     } catch (err: any) {
-      if (err.isWarning && !forceSave) {
+      const payload = err?.data || err;
+      if (payload?.isWarning && !forceSave) {
         setShowConfirmSave(false);
-        setChronologyWarningModal(err.message);
+        setChronologyWarningModal({
+          target: 'MAIN_FORM',
+          message: payload.message || err.message || 'แจ้งเตือนการลงวันที่ย้อนหลัง',
+          details: payload.warningDetails,
+        });
       } else {
         setShowConfirmSave(false);
-        setError(err.message || 'ไม่สามารถบันทึกข้อมูลได้');
+        setChronologyWarningModal(null);
+        setFormError(payload?.message || err.message || 'ไม่สามารถบันทึกข้อมูลได้');
       }
     } finally {
+      submitLockRef.current = false;
       setSaving(false);
     }
   };
 
-  const handleSaveLinkedDoc = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!docModal) return;
+  const saveLinkedDoc = async (forceSave = false) => {
+    if (!docModal || submitLockRef.current) return;
+    if (!docModal.date || !docModal.date.trim()) {
+      setDocModalError('กรุณาระบุวันที่เอกสาร');
+      return;
+    }
+
+    submitLockRef.current = true;
     setSaving(true);
+    setDocModalError(null);
+    setError(null);
     try {
       if (docModal.mode === 'CONSIDERATION') {
         await apiRequest(`/procurements/${docModal.record.id}/consideration`, {
@@ -693,6 +787,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
           body: JSON.stringify({
             considerationDate: docModal.date,
             considerationNumber: docModal.number,
+            force: forceSave,
           }),
         });
       } else {
@@ -701,17 +796,38 @@ export const ProcurementRegistryView: React.FC<Props> = ({
           body: JSON.stringify({
             receiveDate: docModal.date,
             deliveryNoteNo: docModal.number,
+            force: forceSave,
           }),
         });
       }
       setDocModal(null);
+      setChronologyWarningModal(null);
+      setDocModalError(null);
       await fetchRecords();
       onDataChanged?.();
     } catch (err: any) {
-      setError(err.message || 'บันทึกเอกสารเชื่อมโยงไม่สำเร็จ');
+      const payload = err?.data || err;
+      if (payload?.isWarning && !forceSave) {
+        setChronologyWarningModal({
+          target: 'LINKED_DOC',
+          message: payload.message || err.message || 'แจ้งเตือนการลงวันที่ย้อนหลัง',
+          details: payload.warningDetails,
+        });
+      } else {
+        setChronologyWarningModal(null);
+        setDocModalError(
+          payload?.message || err.message || 'บันทึกเอกสารเชื่อมโยงไม่สำเร็จ'
+        );
+      }
     } finally {
+      submitLockRef.current = false;
       setSaving(false);
     }
+  };
+
+  const handleSaveLinkedDoc = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveLinkedDoc(false);
   };
 
   const handleConfirmLock = async (e: React.FormEvent) => {
@@ -1268,9 +1384,12 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                 onChange={(e) => setFiscalYear(e.target.value)}
                 className="flex-1 sm:flex-initial h-9 px-3 text-xs font-bold text-slate-900 bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-teal-600 cursor-pointer shadow-2xs"
               >
-                <option value="2570">ปีงบ 2570 (ปัจจุบัน)</option>
-                <option value="2569">ปีงบ 2569</option>
-                <option value="2568">ปีงบ 2568</option>
+                {fiscalYearOptions.map((fyOpt) => (
+                  <option key={fyOpt} value={String(fyOpt)}>
+                    ปีงบ {fyOpt}
+                    {fyOpt === getFiscalYear() ? ' (ปัจจุบัน)' : ''}
+                  </option>
+                ))}
                 <option value="ALL">ทุกปีงบประมาณ</option>
               </select>
             </div>
@@ -1546,13 +1665,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                                 canWrite &&
                                 (!rec.isLocked || currentUser.role === 'ADMIN')
                               ) {
-                                setDocModal({
-                                  mode: 'CONSIDERATION',
-                                  record: rec,
-                                  date: rec.consideration!.considerationDate,
-                                  number:
-                                    rec.consideration!.considerationNumber,
-                                });
+                                openLinkedDocModal('CONSIDERATION', rec);
                               }
                             }}
                             className="bg-amber-50/90 border border-amber-200 rounded-xl p-2 text-[11px]"
@@ -1571,12 +1684,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                               rec.isLocked && currentUser.role !== 'ADMIN'
                             }
                             onClick={() =>
-                              setDocModal({
-                                mode: 'CONSIDERATION',
-                                record: rec,
-                                date: new Date().toISOString().split('T')[0],
-                                number: '',
-                              })
+                              openLinkedDocModal('CONSIDERATION', rec)
                             }
                             className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold bg-amber-50/90 text-amber-800 hover:bg-amber-100 border border-amber-200 flex items-center justify-center gap-1 cursor-pointer"
                           >
@@ -1602,12 +1710,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                                 canWrite &&
                                 (!rec.isLocked || currentUser.role === 'ADMIN')
                               ) {
-                                setDocModal({
-                                  mode: 'RECEIVING',
-                                  record: rec,
-                                  date: rec.receiving!.receiveDate,
-                                  number: rec.receiving!.deliveryNoteNo,
-                                });
+                                openLinkedDocModal('RECEIVING', rec);
                               }
                             }}
                             className="bg-teal-50/90 border border-teal-200 rounded-xl p-2 text-[11px]"
@@ -1625,14 +1728,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                             disabled={
                               rec.isLocked && currentUser.role !== 'ADMIN'
                             }
-                            onClick={() =>
-                              setDocModal({
-                                mode: 'RECEIVING',
-                                record: rec,
-                                date: new Date().toISOString().split('T')[0],
-                                number: '',
-                              })
-                            }
+                            onClick={() => openLinkedDocModal('RECEIVING', rec)}
                             className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold bg-teal-50/90 text-teal-800 hover:bg-teal-100 border border-teal-200 flex items-center justify-center gap-1 cursor-pointer"
                           >
                             <Plus className="w-3.5 h-3.5 text-teal-600" />
@@ -1972,14 +2068,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                                     (!rec.isLocked ||
                                       currentUser.role === 'ADMIN')
                                   ) {
-                                    setDocModal({
-                                      mode: 'CONSIDERATION',
-                                      record: rec,
-                                      date: rec.consideration!
-                                        .considerationDate,
-                                      number:
-                                        rec.consideration!.considerationNumber,
-                                    });
+                                    openLinkedDocModal('CONSIDERATION', rec);
                                   }
                                 }}
                                 className="bg-amber-50/90 hover:bg-amber-100/80 border border-amber-200 rounded-xl px-3 py-2 transition-colors max-w-[195px]"
@@ -2001,14 +2090,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                                   rec.isLocked && currentUser.role !== 'ADMIN'
                                 }
                                 onClick={() =>
-                                  setDocModal({
-                                    mode: 'CONSIDERATION',
-                                    record: rec,
-                                    date: new Date()
-                                      .toISOString()
-                                      .split('T')[0],
-                                    number: '',
-                                  })
+                                  openLinkedDocModal('CONSIDERATION', rec)
                                 }
                                 className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-amber-50/80 text-amber-800 hover:bg-amber-100 border border-amber-200 transition-colors no-print cursor-pointer inline-flex items-center gap-1"
                               >
@@ -2037,12 +2119,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                                     (!rec.isLocked ||
                                       currentUser.role === 'ADMIN')
                                   ) {
-                                    setDocModal({
-                                      mode: 'RECEIVING',
-                                      record: rec,
-                                      date: rec.receiving!.receiveDate,
-                                      number: rec.receiving!.deliveryNoteNo,
-                                    });
+                                    openLinkedDocModal('RECEIVING', rec);
                                   }
                                 }}
                                 className="bg-teal-50/90 hover:bg-teal-100/80 border border-teal-200 rounded-xl px-3 py-2 transition-colors max-w-[195px]"
@@ -2062,14 +2139,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                                   rec.isLocked && currentUser.role !== 'ADMIN'
                                 }
                                 onClick={() =>
-                                  setDocModal({
-                                    mode: 'RECEIVING',
-                                    record: rec,
-                                    date: new Date()
-                                      .toISOString()
-                                      .split('T')[0],
-                                    number: '',
-                                  })
+                                  openLinkedDocModal('RECEIVING', rec)
                                 }
                                 className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-teal-50/80 text-teal-800 hover:bg-teal-100 border border-teal-200 transition-colors no-print cursor-pointer inline-flex items-center gap-1"
                               >
@@ -2422,16 +2492,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          setDocModal({
-                            mode: 'CONSIDERATION',
-                            record: drawerRecord,
-                            date:
-                              drawerRecord.consideration?.considerationDate ||
-                              new Date().toISOString().split('T')[0],
-                            number:
-                              drawerRecord.consideration?.considerationNumber ||
-                              '',
-                          })
+                          openLinkedDocModal('CONSIDERATION', drawerRecord)
                         }
                         className="px-2.5 py-1 rounded-md bg-white border border-slate-300 font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
                       >
@@ -2478,15 +2539,7 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          setDocModal({
-                            mode: 'RECEIVING',
-                            record: drawerRecord,
-                            date:
-                              drawerRecord.receiving?.receiveDate ||
-                              new Date().toISOString().split('T')[0],
-                            number:
-                              drawerRecord.receiving?.deliveryNoteNo || '',
-                          })
+                          openLinkedDocModal('RECEIVING', drawerRecord)
                         }
                         className="px-2.5 py-1 rounded-md bg-white border border-slate-300 font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
                       >
@@ -2611,6 +2664,11 @@ export const ProcurementRegistryView: React.FC<Props> = ({
               onChange={() => setIsFormDirty(true)}
               onSubmit={(e) => {
                 e.preventDefault();
+                setFormError(null);
+                if (!formData.requestDate || !formData.requestDate.trim()) {
+                  setFormError('กรุณาระบุวันที่คำขอ');
+                  return;
+                }
                 if (!formData.category || !formData.category.trim()) {
                   setCategoryError('กรุณาเลือกหมวดพัสดุ');
                   return;
@@ -2620,6 +2678,23 @@ export const ProcurementRegistryView: React.FC<Props> = ({
               }}
               className="p-4 sm:p-6 overflow-y-auto space-y-4 flex-1"
             >
+              {formError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-700 flex items-start justify-between gap-2"
+                >
+                  <span>{formError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setFormError(null)}
+                    className="text-red-500 hover:text-red-700 shrink-0 cursor-pointer"
+                    aria-label="ปิดข้อความแจ้งเตือน"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               {/* Live Number Preview Banner */}
               {!editingRecord && numberPreview && (
                 <div className="p-3.5 rounded-xl bg-teal-50/70 border border-teal-200 grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3 text-xs">
@@ -2985,47 +3060,6 @@ export const ProcurementRegistryView: React.FC<Props> = ({
       )}
 
       {/* ==================================================================== */}
-      {/* Modal 1C: Backdated Chronology Warning Modal (force=true override)   */}
-      {/* ==================================================================== */}
-      {chronologyWarningModal && (
-        <div className="fixed inset-0 z-[180] bg-slate-950/60 flex items-center justify-center p-4 no-print">
-          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full p-6 shadow-xl space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-md bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-bold text-slate-900">
-                  แจ้งเตือนการลงวันที่ย้อนหลัง (Chronology Warning)
-                </h3>
-                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  {chronologyWarningModal}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
-              <button
-                type="button"
-                onClick={() => setChronologyWarningModal(null)}
-                className="h-9 px-4 text-xs font-semibold text-slate-700 hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
-              >
-                กลับไปแก้ไขวันที่
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => submitForm(true)}
-                className="h-9 px-4 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-md cursor-pointer"
-              >
-                ยืนยันบันทึกย้อนหลัง (Force Save)
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ==================================================================== */}
       {/* Modal 2: Linked Consideration / Receiving Document Modal             */}
       {/* ==================================================================== */}
       {docModal && (
@@ -3044,7 +3078,10 @@ export const ProcurementRegistryView: React.FC<Props> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setDocModal(null)}
+                onClick={() => {
+                  setDocModal(null);
+                  setDocModalError(null);
+                }}
                 className="text-slate-400 hover:text-slate-600 cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -3052,6 +3089,23 @@ export const ProcurementRegistryView: React.FC<Props> = ({
             </div>
 
             <form onSubmit={handleSaveLinkedDoc} className="space-y-4">
+              {docModalError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700 flex items-start justify-between gap-2"
+                >
+                  <span>{docModalError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setDocModalError(null)}
+                    className="text-red-500 hover:text-red-700 shrink-0 cursor-pointer"
+                    aria-label="ปิดข้อความแจ้งเตือน"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   {docModal.mode === 'CONSIDERATION'
@@ -3062,9 +3116,10 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                   type="date"
                   required
                   value={docModal.date}
-                  onChange={(e) =>
-                    setDocModal({ ...docModal, date: e.target.value })
-                  }
+                  onChange={(e) => {
+                    setDocModalError(null);
+                    setDocModal({ ...docModal, date: e.target.value });
+                  }}
                   className="w-full h-9 px-3 text-sm font-mono border border-slate-300 rounded-md"
                 />
               </div>
@@ -3078,9 +3133,10 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                 <input
                   type="text"
                   value={docModal.number}
-                  onChange={(e) =>
-                    setDocModal({ ...docModal, number: e.target.value })
-                  }
+                  onChange={(e) => {
+                    setDocModalError(null);
+                    setDocModal({ ...docModal, number: e.target.value });
+                  }}
                   placeholder="เว้นว่างเพื่อให้ระบบออกเลขต่อจากลำดับหลักอัตโนมัติ"
                   className="w-full h-9 px-3 text-sm font-mono border border-slate-300 rounded-md"
                 />
@@ -3089,15 +3145,18 @@ export const ProcurementRegistryView: React.FC<Props> = ({
               {docModal.mode === 'RECEIVING' && (
                 <div className="p-3 rounded-md bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
                   เมื่อบันทึกผลตรวจรับพัสดุเรียบร้อยแล้ว ระบบจะทำการ{' '}
-                  <strong>ล็อกรายการอัตโนมัติ (Auto-Lock)</strong>{' '}
-                  เพื่อป้องกันการแก้ไขข้อมูลย้อนหลัง
+                  <strong>ตรวจสอบความถูกต้องของลำดับวัน</strong>{' '}
+                  และบันทึกประวัติในระบบ Audit Log
                 </div>
               )}
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={() => setDocModal(null)}
+                  onClick={() => {
+                    setDocModal(null);
+                    setDocModalError(null);
+                  }}
                   className="h-9 px-4 text-xs font-semibold text-slate-700 hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
                 >
                   ยกเลิก
@@ -3105,12 +3164,143 @@ export const ProcurementRegistryView: React.FC<Props> = ({
                 <button
                   type="submit"
                   disabled={saving}
-                  className="h-9 px-5 text-xs font-semibold rounded-md cursor-pointer bg-teal-700 hover:bg-teal-800 text-white"
+                  className="h-9 px-5 text-xs font-semibold rounded-md cursor-pointer bg-teal-700 hover:bg-teal-800 text-white disabled:opacity-60"
                 >
                   {saving ? 'กำลังบันทึก...' : 'บันทึกข้อมูล'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* Reusable Modal: Global Backdated Chronology Confirmation Dialog      */}
+      {/* (z-[190] overlays both Main Form z-[140] & Linked Doc Modal z-[150])*/}
+      {/* ==================================================================== */}
+      {chronologyWarningModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="backdated-confirm-title"
+          className="fixed inset-0 z-[190] bg-slate-950/65 flex items-center justify-center p-4 no-print"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3
+                  id="backdated-confirm-title"
+                  className="text-base font-bold text-slate-900"
+                >
+                  ยืนยันการบันทึกข้อมูลลงวันที่ย้อนหลัง
+                </h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {chronologyWarningModal.message}
+                </p>
+              </div>
+            </div>
+
+            {chronologyWarningModal.details && (
+              <div className="rounded-lg bg-amber-50/80 border border-amber-200 p-3.5 text-xs space-y-1.5 text-slate-700">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">วันที่ต้องการบันทึก:</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {chronologyWarningModal.details.requestedDate}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">วันที่รายการล่าสุดในระบบ:</span>
+                  <span className="font-mono font-bold text-amber-800">
+                    {chronologyWarningModal.details.latestDate}
+                  </span>
+                </div>
+                {(chronologyWarningModal.details.latestNumber ||
+                  chronologyWarningModal.details.latestRequestId) && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">เลขที่รายการล่าสุด:</span>
+                    <span className="font-mono font-semibold text-slate-800">
+                      {chronologyWarningModal.details.latestNumber ||
+                        chronologyWarningModal.details.latestRequestId}
+                    </span>
+                  </div>
+                )}
+                {chronologyWarningModal.details.issuesNumber ? (
+                  <>
+                    {chronologyWarningModal.details.expectedRequestId && (
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500">
+                          เลขที่คำขอที่จะได้รับ:
+                        </span>
+                        <span className="font-mono font-bold text-teal-700">
+                          {chronologyWarningModal.details.expectedRequestId}
+                        </span>
+                      </div>
+                    )}
+                    {chronologyWarningModal.details.expectedOfficialNumber && (
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500">
+                          {labels.officialLabel}ที่จะได้รับ:
+                        </span>
+                        <span className="font-mono font-bold text-teal-700">
+                          {chronologyWarningModal.details.expectedOfficialNumber}
+                        </span>
+                      </div>
+                    )}
+                    {chronologyWarningModal.details.expectedDocumentNumber && (
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-500">
+                          เลขที่เอกสารที่จะได้รับ:
+                        </span>
+                        <span className="font-mono font-bold text-teal-700">
+                          {chronologyWarningModal.details.expectedDocumentNumber}
+                        </span>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-500">สถานะเลขทะเบียน:</span>
+                    <span className="font-medium text-slate-800">
+                      คงเลขทะเบียนเดิม (ไม่ออกเลขใหม่ซ้ำ)
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between gap-2 pt-1 border-t border-amber-200/70">
+                  <span className="text-slate-500">ปีงบประมาณ:</span>
+                  <span className="font-mono font-semibold text-slate-800">
+                    พ.ศ. {chronologyWarningModal.details.fiscalYear}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setChronologyWarningModal(null)}
+                className="h-9 px-4 text-xs font-semibold text-slate-700 hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer disabled:opacity-50"
+              >
+                กลับไปแก้ไข
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  if (chronologyWarningModal.target === 'MAIN_FORM') {
+                    void submitForm(true);
+                  } else {
+                    void saveLinkedDoc(true);
+                  }
+                }}
+                className="h-9 px-4 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-md cursor-pointer disabled:opacity-60"
+              >
+                {saving ? 'กำลังบันทึก...' : 'ยืนยันบันทึกย้อนหลัง'}
+              </button>
+            </div>
           </div>
         </div>
       )}

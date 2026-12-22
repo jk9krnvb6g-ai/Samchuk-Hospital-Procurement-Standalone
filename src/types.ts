@@ -188,6 +188,23 @@ export interface ProcurementRecord {
 }
 
 /**
+ * รายละเอียดประกอบการยืนยันบันทึกข้อมูลลงวันที่ย้อนหลัง (Soft Chronology Warning)
+ */
+export interface BackdateWarningDetails {
+  step: 'PROCUREMENT_CREATE' | 'PROCUREMENT_EDIT' | 'CONSIDERATION' | 'RECEIVING';
+  requestedDate: string;
+  latestDate: string;
+  latestNumber?: string | null;
+  latestRequestId?: string | null;
+  expectedRequestId?: string | null;
+  expectedOfficialNumber?: string | null;
+  expectedDocumentNumber?: string | null;
+  fiscalYear: number;
+  issuesNumber: boolean;
+  recordType?: RecordType | string;
+}
+
+/**
  * ประเภทเหตุการณ์ที่บันทึกในประวัติการใช้งานระบบ (ตาราง `audit_logs`)
  */
 export type AuditAction =

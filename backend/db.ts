@@ -37,6 +37,7 @@ import {
   parseOfficialRunningNumber,
   resolveWorkGroupPrefix,
   shouldIssueOfficialNumber,
+  toArabic,
 } from '../src/shared/numbering';
 import { RecordType } from '../src/types';
 import { logger } from './logger';
@@ -2451,6 +2452,10 @@ export async function generateOfficialNumberTx(
 
     let maxNum = 0;
     for (const row of existingRows) {
+      const fySuffixMatch = toArabic(row.official_number || '').match(/\/(\d{4})$/);
+      if (fySuffixMatch && Number(fySuffixMatch[1]) !== fy) {
+        continue;
+      }
       const num = parseOfficialRunningNumber(row.official_number, resolvedPrefix);
       if (num > maxNum) maxNum = num;
     }
@@ -2484,8 +2489,208 @@ export async function generateOfficialNumberTx(
 }
 
 /**
+ * คำนวณตัวอย่างเลขลำดับหลัก (Master Sequence) และเลขทะเบียน PO/HO/OTHER ล่วงหน้าแบบ Read-Only
+ */
+export async function previewNextNumbersTx(
+  tx: { query<T = DbRow>(sql: string, params?: any[]): Promise<T[]> },
+  options: {
+    type: RecordType | string;
+    amount: number | null | undefined;
+    requestDate: string;
+    departmentId?: string | null;
+    explicitPrefix?: string | null;
+  }
+): Promise<{
+  fiscalYear: number;
+  previewRequestId: string;
+  previewOfficialNumber: string | null;
+}> {
+  const targetDate = normalizeDbDate(options.requestDate) || new Date().toISOString().split('T')[0];
+  const fy = getFiscalYear(targetDate);
+  const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
+
+  let deptRows: DbRow[] = [];
+  if (options.departmentId) {
+    deptRows = await tx.query(`SELECT * FROM departments WHERE id = ?`, [options.departmentId]);
+  }
+  if (deptRows.length === 0) {
+    deptRows = await tx.query(`SELECT * FROM departments ORDER BY id LIMIT 1`);
+  }
+
+  const rawReqPrefix = options.explicitPrefix?.trim() || deptRows[0]?.request_prefix || deptRows[0]?.doc_prefix;
+  const reqPrefix = String(rawReqPrefix || '').trim() || 'สพ.';
+  const formattedReqPrefix = reqPrefix.endsWith('/') ? reqPrefix : `${reqPrefix}/`;
+
+  let storedMasterSeq = legacyInMemorySequences.get(`MASTER_SEQ:${fy}:${formattedReqPrefix}`) ?? 0;
+  if (hasTable('document_sequences')) {
+    const seqRows = await tx.query<{ current_seq: number }>(
+      `SELECT current_seq FROM document_sequences
+       WHERE scope_type = 'MASTER_SEQ' AND fiscal_year = ? AND scope_key = ?`,
+      [fy, formattedReqPrefix]
+    );
+    storedMasterSeq = Math.max(storedMasterSeq, Number(seqRows[0]?.current_seq ?? 0));
+  }
+
+  const pattern = `${reqPrefix.replace(/\/+$/, '')}%`;
+  const hasProcFy = hasColumn('procurements', 'fiscal_year');
+  const hasConsProcId = hasColumn('considerations', 'procurement_id');
+  const hasRecvProcId = hasColumn('receivings', 'procurement_id');
+  const consJoinClause = hasConsProcId
+    ? '(c.procurement_id = p.id OR (c.procurement_id IS NULL AND c.request_id = p.request_id))'
+    : 'c.request_id = p.request_id';
+  const recvJoinClause = hasRecvProcId
+    ? '(r.procurement_id = p.id OR (r.procurement_id IS NULL AND r.request_id = p.request_id))'
+    : 'r.request_id = p.request_id';
+
+  const [rowsP, rowsC, rowsR, linkedC, linkedR] = await Promise.all([
+    hasProcFy
+      ? tx.query<{ val: string }>(
+          `SELECT request_id AS val FROM procurements
+           WHERE request_id LIKE ?
+             AND (request_date BETWEEN ? AND ? OR request_date BETWEEN ? AND ? OR fiscal_year = ?)`,
+          [pattern, start, end, thaiStart, thaiEnd, fy]
+        )
+      : tx.query<{ val: string }>(
+          `SELECT request_id AS val FROM procurements
+           WHERE request_id LIKE ?
+             AND (request_date BETWEEN ? AND ? OR request_date BETWEEN ? AND ?)`,
+          [pattern, start, end, thaiStart, thaiEnd]
+        ),
+    tx.query<{ val: string }>(
+      `SELECT consideration_number AS val FROM considerations
+       WHERE consideration_number LIKE ?
+         AND (consideration_date BETWEEN ? AND ? OR consideration_date BETWEEN ? AND ?)`,
+      [pattern, start, end, thaiStart, thaiEnd]
+    ),
+    tx.query<{ val: string }>(
+      `SELECT delivery_note_no AS val FROM receivings
+       WHERE delivery_note_no LIKE ?
+         AND (receive_date BETWEEN ? AND ? OR receive_date BETWEEN ? AND ?)`,
+      [pattern, start, end, thaiStart, thaiEnd]
+    ),
+    hasProcFy
+      ? tx.query<{ val: string }>(
+          `SELECT c.consideration_number AS val
+           FROM considerations c
+           JOIN procurements p ON ${consJoinClause}
+           WHERE c.consideration_number LIKE ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)`,
+          [pattern, start, end, thaiStart, thaiEnd, fy]
+        )
+      : tx.query<{ val: string }>(
+          `SELECT c.consideration_number AS val
+           FROM considerations c
+           JOIN procurements p ON ${consJoinClause}
+           WHERE c.consideration_number LIKE ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)`,
+          [pattern, start, end, thaiStart, thaiEnd]
+        ),
+    hasProcFy
+      ? tx.query<{ val: string }>(
+          `SELECT r.delivery_note_no AS val
+           FROM receivings r
+           JOIN procurements p ON ${recvJoinClause}
+           WHERE r.delivery_note_no LIKE ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)`,
+          [pattern, start, end, thaiStart, thaiEnd, fy]
+        )
+      : tx.query<{ val: string }>(
+          `SELECT r.delivery_note_no AS val
+           FROM receivings r
+           JOIN procurements p ON ${recvJoinClause}
+           WHERE r.delivery_note_no LIKE ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)`,
+          [pattern, start, end, thaiStart, thaiEnd]
+        ),
+  ]);
+
+  let maxMasterNum = 0;
+  for (const r of [...rowsP, ...rowsC, ...rowsR, ...linkedC, ...linkedR]) {
+    const n = parseMasterSequenceNumber(r.val);
+    if (n > maxMasterNum) maxMasterNum = n;
+  }
+
+  const nextMasterSeq = Math.max(maxMasterNum, storedMasterSeq) + 1;
+  const previewRequestId = formatMasterSequenceNumber(formattedReqPrefix, nextMasterSeq);
+
+  let previewOfficialNumber: string | null = null;
+  const parsedAmount =
+    options.amount === null || options.amount === undefined ? null : Number(options.amount);
+
+  if (shouldIssueOfficialNumber(parsedAmount, options.type)) {
+    const wgId = deptRows[0]?.work_group_id || 'default_wg';
+    const wgRows = await tx.query<{ prefix: string }>(
+      `SELECT prefix FROM work_groups WHERE id = ?`,
+      [wgId]
+    );
+    const resolvedWgPrefix = resolveWorkGroupPrefix(
+      options.type || RecordType.PURCHASE,
+      wgRows[0]?.prefix
+    );
+
+    const scopeType = `OFFICIAL_${options.type || RecordType.PURCHASE}`;
+    const scopeKey = `${wgId}:${resolvedWgPrefix}`;
+    let storedOffSeq = legacyInMemorySequences.get(`${scopeType}:${fy}:${scopeKey}`) ?? 0;
+
+    if (hasTable('document_sequences')) {
+      const offSeqRows = await tx.query<{ current_seq: number }>(
+        `SELECT current_seq FROM document_sequences
+         WHERE scope_type = ? AND fiscal_year = ? AND scope_key = ?`,
+        [scopeType, fy, scopeKey]
+      );
+      storedOffSeq = Math.max(storedOffSeq, Number(offSeqRows[0]?.current_seq ?? 0));
+    }
+
+    const offRows = hasProcFy
+      ? await tx.query<{ official_number: string }>(
+          `SELECT p.official_number
+           FROM procurements p
+           LEFT JOIN departments d ON p.department_id = d.id
+           WHERE (d.work_group_id = ? OR ? = 'default_wg')
+             AND p.type = ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ? OR p.fiscal_year = ?)
+             AND p.official_number LIKE ?`,
+          [wgId, wgId, options.type || RecordType.PURCHASE, start, end, thaiStart, thaiEnd, fy, `${resolvedWgPrefix}%`]
+        )
+      : await tx.query<{ official_number: string }>(
+          `SELECT p.official_number
+           FROM procurements p
+           LEFT JOIN departments d ON p.department_id = d.id
+           WHERE (d.work_group_id = ? OR ? = 'default_wg')
+             AND p.type = ?
+             AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)
+             AND p.official_number LIKE ?`,
+          [wgId, wgId, options.type || RecordType.PURCHASE, start, end, thaiStart, thaiEnd, `${resolvedWgPrefix}%`]
+        );
+
+    let maxOffNum = 0;
+    for (const r of offRows) {
+      const fySuffixMatch = toArabic(r.official_number || '').match(/\/(\d{4})$/);
+      if (fySuffixMatch && Number(fySuffixMatch[1]) !== fy) continue;
+      const n = parseOfficialRunningNumber(r.official_number, resolvedWgPrefix);
+      if (n > maxOffNum) maxOffNum = n;
+    }
+
+    const nextOffSeq = Math.max(maxOffNum, storedOffSeq) + 1;
+    previewOfficialNumber = formatOfficialNumber(
+      options.type || RecordType.PURCHASE,
+      resolvedWgPrefix,
+      nextOffSeq,
+      fy
+    );
+  }
+
+  return {
+    fiscalYear: fy,
+    previewRequestId,
+    previewOfficialNumber,
+  };
+}
+
+/**
  * ฟังก์ชันตรวจสอบการลงวันที่ย้อนหลัง (Backdated Chronology Warning Guard)
- * รองรับทั้งกรณีที่มีและไม่มีคอลัมน์ `procurements.fiscal_year`
+ * รองรับทั้งกรณีที่มีและไม่มีคอลัมน์ `procurements.fiscal_year`,
+ * รองรับทั้ง PO, HO, OTHER, รายการไม่ระบุเงิน/0 บาท และการแก้ไขวันที่ของรายการเดิม
  */
 export async function checkBackdatedChronologyTx(
   tx: DbTransaction,
@@ -2494,9 +2699,17 @@ export async function checkBackdatedChronologyTx(
     amount: number | null | undefined;
     requestDate: string;
     departmentId?: string | null;
+    excludeRecordId?: string | null;
   }
-): Promise<{ valid: boolean; message?: string }> {
-  if (!shouldIssueOfficialNumber(options.amount, options.type) || !options.departmentId) {
+): Promise<{
+  valid: boolean;
+  message?: string;
+  latestDate?: string;
+  latestNumber?: string | null;
+  latestRequestId?: string | null;
+  fiscalYear?: number;
+}> {
+  if (!options.departmentId) {
     return { valid: true };
   }
 
@@ -2511,53 +2724,244 @@ export async function checkBackdatedChronologyTx(
   const fy = getFiscalYear(cleanReqDate);
   const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
   const hasProcFy = hasColumn('procurements', 'fiscal_year');
+  const excludeId = options.excludeRecordId || '';
+  const willIssueOfficial = shouldIssueOfficialNumber(options.amount, options.type);
 
-  const rows = hasProcFy
-    ? await tx.query<{ official_number: string; request_date: string }>(
-        `SELECT p.official_number, p.request_date
-         FROM procurements p
-         JOIN departments d ON p.department_id = d.id
-         WHERE d.work_group_id = ?
-           AND p.type = ?
-           AND (p.fiscal_year = ? OR p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)
-           AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
-           AND p.official_number IS NOT NULL`,
-        [wgId, options.type, fy, start, end, thaiStart, thaiEnd]
-      )
-    : await tx.query<{ official_number: string; request_date: string }>(
-        `SELECT p.official_number, p.request_date
-         FROM procurements p
-         JOIN departments d ON p.department_id = d.id
-         WHERE d.work_group_id = ?
-           AND p.type = ?
-           AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)
-           AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
-           AND p.official_number IS NOT NULL`,
-        [wgId, options.type, start, end, thaiStart, thaiEnd]
-      );
+  const fyFilterSql = hasProcFy
+    ? `(p.fiscal_year = ? OR (p.fiscal_year IS NULL AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)))`
+    : `(p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)`;
+  const fyFilterParams = hasProcFy
+    ? [fy, start, end, thaiStart, thaiEnd]
+    : [start, end, thaiStart, thaiEnd];
 
-  if (rows.length === 0) return { valid: true };
+  if (willIssueOfficial) {
+    const rows = await tx.query<{
+      id: string;
+      request_id: string;
+      official_number: string;
+      request_date: string;
+    }>(
+      `SELECT p.id, p.request_id, p.official_number, p.request_date
+       FROM procurements p
+       JOIN departments d ON p.department_id = d.id
+       WHERE d.work_group_id = ?
+         AND p.type = ?
+         AND ${fyFilterSql}
+         AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
+         AND p.official_number IS NOT NULL
+         AND p.id <> ?`,
+      [wgId, options.type, ...fyFilterParams, excludeId]
+    );
 
-  let maxNum = 0;
-  let latestRecord: { official_number: string; request_date: string } | null = null;
-  for (const r of rows) {
-    const num = parseOfficialRunningNumber(r.official_number);
-    if (num > maxNum) {
-      maxNum = num;
-      latestRecord = {
-        official_number: r.official_number,
-        request_date: normalizeDbDate(r.request_date),
+    if (rows.length > 0) {
+      let latestDate = '';
+      let latestNum = -1;
+      let latestRecord: { official_number: string; request_id: string; request_date: string } | null = null;
+
+      for (const r of rows) {
+        const rDate = normalizeDbDate(r.request_date);
+        const rNum = parseOfficialRunningNumber(r.official_number);
+        if (
+          rDate > latestDate ||
+          (rDate === latestDate && rNum > latestNum)
+        ) {
+          latestDate = rDate;
+          latestNum = rNum;
+          latestRecord = {
+            official_number: r.official_number,
+            request_id: r.request_id,
+            request_date: rDate,
+          };
+        }
+      }
+
+      if (latestRecord && cleanReqDate < latestRecord.request_date) {
+        return {
+          valid: false,
+          latestDate: latestRecord.request_date,
+          latestNumber: latestRecord.official_number,
+          latestRequestId: latestRecord.request_id,
+          fiscalYear: fy,
+          message: `วันที่คำขอ (${cleanReqDate}) ย้อนหลังกว่าเลขที่ล่าสุดของกลุ่มงาน (${latestRecord.official_number} ลงวันที่ ${latestRecord.request_date}) ยืนยันการบันทึกย้อนหลังหรือไม่?`,
+        };
+      }
+    }
+  }
+
+  // ตรวจสอบระดับฝ่าย/งาน (รองรับรายการที่ยังไม่ออกเลข PO/HO เช่น ไม่ระบุเงิน หรือ 0.00 บาท)
+  const deptRecords = await tx.query<{
+    id: string;
+    request_id: string;
+    official_number: string | null;
+    request_date: string;
+  }>(
+    `SELECT p.id, p.request_id, p.official_number, p.request_date
+     FROM procurements p
+     WHERE p.department_id = ?
+       AND p.type = ?
+       AND ${fyFilterSql}
+       AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
+       AND p.id <> ?`,
+    [options.departmentId, options.type, ...fyFilterParams, excludeId]
+  );
+
+  if (deptRecords.length === 0) return { valid: true };
+
+  let latestDeptDate = '';
+  let latestDeptSeq = -1;
+  let latestDeptRecord: { official_number: string | null; request_id: string; request_date: string } | null = null;
+
+  for (const r of deptRecords) {
+    const rDate = normalizeDbDate(r.request_date);
+    const rSeq = parseMasterSequenceNumber(r.request_id);
+    if (
+      rDate > latestDeptDate ||
+      (rDate === latestDeptDate && rSeq > latestDeptSeq)
+    ) {
+      latestDeptDate = rDate;
+      latestDeptSeq = rSeq;
+      latestDeptRecord = {
+        official_number: r.official_number || null,
+        request_id: r.request_id,
+        request_date: rDate,
       };
     }
   }
 
-  if (latestRecord && cleanReqDate < latestRecord.request_date) {
+  if (latestDeptRecord && cleanReqDate < latestDeptRecord.request_date) {
+    const latestLabel = latestDeptRecord.official_number || latestDeptRecord.request_id;
     return {
       valid: false,
-      message: `วันที่คำขอ (${cleanReqDate}) ย้อนหลังกว่าเลขที่ล่าสุดของกลุ่มงาน (${latestRecord.official_number} ลงวันที่ ${latestRecord.request_date}) ยืนยันการออกเลขทะเบียนหรือไม่?`,
+      latestDate: latestDeptRecord.request_date,
+      latestNumber: latestLabel,
+      latestRequestId: latestDeptRecord.request_id,
+      fiscalYear: fy,
+      message: `วันที่คำขอ (${cleanReqDate}) ย้อนหลังกว่ารายการล่าสุด (${latestLabel} ลงวันที่ ${latestDeptRecord.request_date}) ยืนยันการบันทึกย้อนหลังหรือไม่?`,
     };
   }
 
+  return { valid: true };
+}
+
+/**
+ * ตรวจสอบการลงวันที่ย้อนหลังสำหรับขั้นตอนที่ 2 (รายงานขอ/ผลพิจารณา) และขั้นตอนที่ 3 (ตรวจรับพัสดุ)
+ */
+export async function checkStepBackdatedChronologyTx(
+  tx: DbTransaction,
+  options: {
+    step: 'CONSIDERATION' | 'RECEIVING';
+    targetDate: string;
+    departmentId?: string | null;
+    fiscalYear: number;
+    excludeProcurementId: string;
+  }
+): Promise<{
+  valid: boolean;
+  message?: string;
+  latestDate?: string;
+  latestNumber?: string | null;
+  fiscalYear?: number;
+}> {
+  if (!options.departmentId) return { valid: true };
+
+  const cleanDate = normalizeDbDate(options.targetDate);
+  const fy = options.fiscalYear;
+  const { start, end, thaiStart, thaiEnd } = getFiscalYearDateRange(fy);
+  const hasProcFy = hasColumn('procurements', 'fiscal_year');
+
+  const fyFilterSql = hasProcFy
+    ? `(p.fiscal_year = ? OR (p.fiscal_year IS NULL AND (p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)))`
+    : `(p.request_date BETWEEN ? AND ? OR p.request_date BETWEEN ? AND ?)`;
+  const fyFilterParams = hasProcFy
+    ? [fy, start, end, thaiStart, thaiEnd]
+    : [start, end, thaiStart, thaiEnd];
+
+  if (options.step === 'CONSIDERATION') {
+    const hasConsProcId = hasColumn('considerations', 'procurement_id');
+    const joinClause = hasConsProcId
+      ? '(c.procurement_id = p.id OR (c.procurement_id IS NULL AND c.request_id = p.request_id))'
+      : 'c.request_id = p.request_id';
+    const rows = await tx.query<{
+      doc_no: string;
+      doc_date: string;
+    }>(
+      `SELECT c.consideration_number AS doc_no, c.consideration_date AS doc_date
+       FROM considerations c
+       JOIN procurements p ON ${joinClause}
+       WHERE p.department_id = ?
+         AND ${fyFilterSql}
+         AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
+         AND p.id <> ?
+         AND c.consideration_date IS NOT NULL`,
+      [options.departmentId, ...fyFilterParams, options.excludeProcurementId]
+    );
+
+    let latestDate = '';
+    let latestSeq = -1;
+    let latestNum: string | null = null;
+    for (const r of rows) {
+      const d = normalizeDbDate(r.doc_date);
+      const seq = parseMasterSequenceNumber(r.doc_no);
+      if (d && (d > latestDate || (d === latestDate && seq > latestSeq))) {
+        latestDate = d;
+        latestSeq = seq;
+        latestNum = r.doc_no || null;
+      }
+    }
+
+    if (latestDate && cleanDate < latestDate) {
+      return {
+        valid: false,
+        latestDate,
+        latestNumber: latestNum,
+        fiscalYear: fy,
+        message: `วันที่รายงานขอ/พิจารณา (${cleanDate}) ย้อนหลังกว่ารายการล่าสุด (${latestNum || '-'} ลงวันที่ ${latestDate}) ยืนยันการบันทึกย้อนหลังหรือไม่?`,
+      };
+    }
+    return { valid: true };
+  }
+
+  const hasRecvProcId = hasColumn('receivings', 'procurement_id');
+  const joinClause = hasRecvProcId
+    ? '(r.procurement_id = p.id OR (r.procurement_id IS NULL AND r.request_id = p.request_id))'
+    : 'r.request_id = p.request_id';
+  const rows = await tx.query<{
+    doc_no: string;
+    doc_date: string;
+  }>(
+    `SELECT r.delivery_note_no AS doc_no, r.receive_date AS doc_date
+     FROM receivings r
+     JOIN procurements p ON ${joinClause}
+     WHERE p.department_id = ?
+       AND ${fyFilterSql}
+       AND (p.is_deleted = 0 OR p.is_deleted IS NULL)
+       AND p.id <> ?
+       AND r.receive_date IS NOT NULL`,
+    [options.departmentId, ...fyFilterParams, options.excludeProcurementId]
+  );
+
+  let latestDate = '';
+  let latestSeq = -1;
+  let latestNum: string | null = null;
+  for (const r of rows) {
+    const d = normalizeDbDate(r.doc_date);
+    const seq = parseMasterSequenceNumber(r.doc_no);
+    if (d && (d > latestDate || (d === latestDate && seq > latestSeq))) {
+      latestDate = d;
+      latestSeq = seq;
+      latestNum = r.doc_no || null;
+    }
+  }
+
+  if (latestDate && cleanDate < latestDate) {
+    return {
+      valid: false,
+      latestDate,
+      latestNumber: latestNum,
+      fiscalYear: fy,
+      message: `วันที่ตรวจรับ/ผลพิจารณา (${cleanDate}) ย้อนหลังกว่ารายการล่าสุด (${latestNum || '-'} ลงวันที่ ${latestDate}) ยืนยันการบันทึกย้อนหลังหรือไม่?`,
+    };
+  }
   return { valid: true };
 }
 

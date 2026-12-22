@@ -45,6 +45,27 @@ export function toThaiNum(num: string | number | null | undefined): string {
 }
 
 /**
+ * ตรวจสอบความถูกต้องของวันที่รูปแบบ YYYY-MM-DD ตามปฏิทินจริง (ป้องกันวันที่ผิด เช่น 2026-02-30)
+ */
+export function isValidIsoDateString(dateStr: string | null | undefined): boolean {
+  if (!dateStr || typeof dateStr !== 'string') return false;
+  const trimmed = dateStr.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return false;
+  const [yStr, mStr, dStr] = trimmed.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() + 1 === m &&
+    dt.getUTCDate() === d
+  );
+}
+
+/**
  * คำนวณปีงบประมาณราชการไทยในรูปแบบ พ.ศ. (เช่น 2569, 2570)
  * กฎปีงบประมาณภาครัฐ:
  * - เริ่มต้นวันที่ 1 ตุลาคม ของปีก่อนหน้า จนถึงวันที่ 30 กันยายน ของปีงบประมาณนั้น

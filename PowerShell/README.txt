@@ -10,12 +10,15 @@ SAM-DEV V1.3 FINAL EDITION — ชุดสคริปต์หลัก Easy D
 ที่ถูกเรียกใช้งานโดยไฟล์ในโฟลเดอร์ `BAT/` (หรือเรียกผ่าน PowerShell โดยตรงเมื่อจำเป็น)
 ออกแบบตามมาตรฐาน SAM-DEV V1.3 FINAL EDITION (SIMPLE FIRST / KISS):
   - ใช้ Exclusive Operation Lock (`D:\WebApps\Procurement\Config\deployment-operation.lock`)
-    เพื่อป้องกันการรัน Install, Update, Rollback หรือ Restart ซ้อนกัน
+    พร้อม `ownerId` เพื่อป้องกันการรัน Install, Update, Rollback, Backup หรือ Restart ซ้อนกัน
+    โดยปล่อยหรือลบ Lock ได้เฉพาะเจ้าของ Lock เท่านั้น และรองรับการเรียก `Backup.ps1` จาก `Update.ps1`/`Rollback.ps1`
+    ผ่าน `-ParentLockOwnerId` โดยไม่เกิด Deadlock
   - แสดง Database Target ปัจจุบัน (`procurement_db_test` [TEST] หรือ `procurement_db` [PRODUCTION])
     อย่างชัดเจน และห้ามเปลี่ยน Database Target หรือรัน Auto-Migrate อัตโนมัติ
-  - ห้ามรัน `npm ci` หรือ `npm run build` ด้วยบัญชี `NT AUTHORITY\SYSTEM` และใช้ `--ignore-scripts`
-    เสมอเพื่อไม่ให้รัน dependency lifecycle scripts ด้วยสิทธิ์สูง
-  - ตรวจสอบ `$LASTEXITCODE` ของทุกคำสั่ง Native (`git`, `node`, `npm`, `icacls`, `sc.exe`)
+  - แยกขั้นตอน `npm ci --ignore-scripts`, `npm run lint`, `npm run build` และการตรวจสอบ `node --import tsx`
+    ให้รันด้วยบัญชีสิทธิ์ต่ำ (`NT AUTHORITY\NetworkService` ระดับ `/RL LIMITED`) ห้ามรันด้วยสิทธิ์ `Administrator`
+    หรือ `NT AUTHORITY\SYSTEM` และห้ามเรียกใช้สคริปต์ PowerShell จากโฟลเดอร์ `App` ด้วยสิทธิ์สูงโดยอัตโนมัติ
+  - ตรวจสอบ `$LASTEXITCODE` ของทุกคำสั่ง Native (`git`, `node`, `npm`, `icacls`, `sc.exe`, `schtasks.exe`)
     และไม่แสดงสถานะ `SUCCESS` จนกว่าการตรวจสอบ HTTPS Health Check และ Running Commit จริงจะผ่านครบถ้วน
 
 บนเซิร์ฟเวอร์จริง สคริปต์ชุดนี้จะถูกติดตั้งไว้ที่ `D:\WebApps\Procurement\Tools\PowerShell\`
@@ -27,11 +30,11 @@ SAM-DEV V1.3 FINAL EDITION — ชุดสคริปต์หลัก Easy D
 (1) Install.ps1
 --------------------------------------------------------------------------------
 - หน้าที่: ตรวจสอบความพร้อมของเครื่อง (OS, Pinned Node.js v22.23.5, Port 4102, ใบรับรอง HTTPS,
-  ไฟล์ `.env.production`), ติดตั้งจาก Approved Commit, รัน `npm ci --ignore-scripts` และ `npm run build`,
-  ทดสอบ Runtime Import (`node --import tsx`), ตรวจ Read-Only DB Schema Audit, คัดลอกชุด Tools ไปยัง
-  `D:\WebApps\Procurement\Tools\` พร้อมตั้งค่า ACL, ลงทะเบียนบริการ `ProcurementStandalone` (WinSW)
-  และตรวจ HTTPS Health Check
-- พารามิเตอร์: `-TargetCommit <SHA>`, `-Force`, `-InstallRoot`, `-BackupRoot`, `-HostIp`, `-Port`
+  ไฟล์ `.env.production`), ติดตั้งจาก Approved Commit, แยกขั้นตอน `npm ci --ignore-scripts` และ `npm run build`
+  ไปรันด้วยบัญชีสิทธิ์ต่ำ (`$BuilderAccount`), ทดสอบ Runtime Import (`node --import tsx`), ตรวจ Read-Only DB Schema Audit,
+  คัดลอกชุด Tools ไปยัง `D:\WebApps\Procurement\Tools\` (`BAT\`, `PowerShell\`, `docs\`) พร้อมตั้งค่า ACL,
+  ลงทะเบียนบริการ `ProcurementStandalone` (WinSW) และตรวจ HTTPS Health Check
+- พารามิเตอร์: `-TargetCommit <SHA>`, `-Force`, `-InstallRoot`, `-BackupRoot`, `-HostIp`, `-Port`, `-BuilderAccount`
 - ข้อควรระวัง: รันซ้ำได้อย่างปลอดภัย (Safe Rerun) โดยไม่ทับ `.env.production` หรือใบรับรองเดิม
 
 --------------------------------------------------------------------------------
@@ -40,31 +43,36 @@ SAM-DEV V1.3 FINAL EDITION — ชุดสคริปต์หลัก Easy D
 - หน้าที่: อัปเดตระบบแบบ In-Place ตามมาตรฐาน SAM-DEV V1.3:
   1) ตรวจสอบว่า Git Working Tree สะอาด (`git status --porcelain`) และดึงข้อมูล (`git fetch origin`)
   2) แสดง Current Commit, Latest Commit และ Changelog ให้ผู้ดูแลระบุและยืนยัน Approved Commit SHA
-  3) เรียก `Backup.ps1` เพื่อสำรองข้อมูลและตรวจสอบ SHA-256 + Runtime Import ก่อนหยุดบริการ
-  4) หยุดเฉพาะบริการ `ProcurementStandalone`
+  3) เรียก `Backup.ps1 -ParentLockOwnerId` เพื่อสำรองข้อมูลและตรวจสอบความสมบูรณ์ครบทุกส่วนก่อนหยุดบริการ
+  4) หยุดเฉพาะบริการ `ProcurementStandalone` และตรวจสอบว่า Stopped จริงและพอร์ต 4102 ว่างแล้วก่อนแก้ไข App
   5) สลับโค้ดด้วย `git checkout --detach <ApprovedCommit>` และตรวจ Git HEAD จริง
-  6) รัน `npm ci --ignore-scripts`, `npm run lint`, `npm run build`, ตรวจ `node --import tsx`,
-     ตรวจ Read-Only DB Audit และตรวจสิทธิ์ `NT AUTHORITY\LocalService`
-  7) อัปเดต `release_metadata.json` เริ่มบริการ และตรวจ HTTPS Health Check + Running Commit จริง
-  8) หากล้มเหลวในขั้นตอนใดหลังแก้ไข App จะทำ Automatic Application Rollback กลับไปยังชุดสำรองข้อมูลทันที
-- พารามิเตอร์: `-TargetCommit <ApprovedSHA>`, `-CheckOnly`, `-DryRun`, `-Force`
+  6) แยกขั้นตอน `npm ci --ignore-scripts`, `npm run lint`, `npm run build`, ตรวจ `node --import tsx`
+     และตรวจ Read-Only DB Audit ไปรันด้วยบัญชีสิทธิ์ต่ำ (`$BuilderAccount`, `/RL LIMITED`)
+  7) รักษา `Config\.env.production` เดิม 100%, อัปเดตเฉพาะ `release_metadata.json`, ตั้งค่า ACL ให้ `NT AUTHORITY\LocalService`,
+     เริ่มบริการ และตรวจ HTTPS Health Check + Running Commit จริง
+  8) หากล้มเหลวในขั้นตอนใดหลังแก้ไข App จะตรวจสอบ Backup เก็บ Failed App ไว้ที่ `D:\Backups\Procurement\FailedApps\`
+     และทำ Automatic Application Rollback โดยไม่ทับ `.env.production` และไม่ Rollback ฐานข้อมูลอัตโนมัติ
+- พารามิเตอร์: `-TargetCommit <ApprovedSHA>`, `-CheckOnly`, `-DryRun`, `-Force`, `-BuilderAccount`
 - ข้อควรระวัง: ห้ามระบุ `main` หรือ `latest` เป็นค่า `-TargetCommit` ต้องใช้เลข Commit SHA 7-40 ตัวอักษรเท่านั้น
 
 --------------------------------------------------------------------------------
 (3) Rollback.ps1
 --------------------------------------------------------------------------------
 - หน้าที่: แสดงรายการชุดสำรองข้อมูลที่ผ่านการตรวจสอบใน `D:\Backups\Procurement\Releases\` พร้อมวันที่,
-  Commit และ DB Target ให้ผู้ดูแลเลือกและยืนยัน ตรวจสอบ SHA-256 และความเข้ากันได้กับฐานข้อมูลปัจจุบัน
-  สำรองสถานะปัจจุบันก่อนย้อนกลับ คืนค่าเฉพาะ Application และ Version Metadata แล้วเริ่มบริการและตรวจ Health Check
-- พารามิเตอร์: `-BackupDirectory <Path>`, `-TargetCommit <SHA>`, `-RestoreConfig`, `-Force`
-- ข้อควรระวัง: ย้อนกลับเฉพาะ Application เท่านั้น ห้ามย้อนกลับฐานข้อมูลอัตโนมัติ
+  Commit และ DB Target ให้ผู้ดูแลเลือกและยืนยัน ตรวจสอบความสมบูรณ์ของ Backup (SHA-256, Git Commit,
+  Dependencies, TSX Runtime Import, Frontend Assets และ DB Compatibility) ก่อนหยุดบริการ สำรองสถานะปัจจุบันก่อนย้อนกลับ
+  ตรวจผล Stop Service เก็บ App เดิมไว้ที่ `D:\Backups\Procurement\FailedApps\` คืนค่าเฉพาะ Application
+  (รักษา `.env.production` ปัจจุบัน 100%) แล้วเริ่มบริการและตรวจ Health Check
+- พารามิเตอร์: `-BackupDirectory <Path>`, `-TargetCommit <SHA>`, `-Force`
+- ข้อควรระวัง: ย้อนกลับเฉพาะ Application เท่านั้น ห้ามนำ `.env.production` เก่ามาทับ Config ปัจจุบัน และห้ามย้อนกลับฐานข้อมูลอัตโนมัติ
 
 --------------------------------------------------------------------------------
 (4) Backup.ps1
 --------------------------------------------------------------------------------
-- หน้าที่: สำรอง `App\`, `Config\`, `Service\` และสร้าง `backup_manifest.json` / `release_metadata.json`
-  พร้อม SHA-256 Checksum, ตรวจสอบ Runtime TSX Import และจำกัดสิทธิ์ NTFS ACL เฉพาะ `SYSTEM` และ `Administrators`
-- พารามิเตอร์: `-InstallRoot`, `-BackupRoot`, `-PassThruPath`
+- หน้าที่: จำกัดสิทธิ์ NTFS ACL บนโฟลเดอร์สำรองข้อมูล *ก่อน* คัดลอกไฟล์ความลับ (`.env.production`) สำรอง `App\`, `.git\`,
+  `Config\`, `node_modules\`, `Service\` และสร้าง `backup_manifest.json` / `release_metadata.json` พร้อม SHA-256 Checksum
+  และตรวจสอบความสมบูรณ์ครบทุกส่วน
+- พารามิเตอร์: `-InstallRoot`, `-BackupRoot`, `-ParentLockOwnerId`, `-PassThruPath`
 
 --------------------------------------------------------------------------------
 (5) Check.ps1
